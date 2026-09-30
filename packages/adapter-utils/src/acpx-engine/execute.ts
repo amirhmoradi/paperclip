@@ -452,6 +452,9 @@ interface AcpxPreparedRuntime {
   fastMode: boolean;
   timeoutSec: number;
   timeoutResolution: AdapterExecutionTargetTimeoutResolution;
+  // Context-usage percentage at or above which a persistent session is rotated
+  // after the turn (0 disables). See shouldRotateAcpxSession.
+  sessionRotateAtContextPercent: number;
   sessionKey: string;
   fingerprint: string;
   agentCommand: string | null;
@@ -1908,6 +1911,7 @@ async function buildRuntime(input: {
     asNumber(config.timeoutSec, DEFAULT_ACP_ENGINE_TIMEOUT_SEC),
   );
   const timeoutSec = timeoutResolution.timeoutSec;
+  const sessionRotateAtContextPercent = normalizeSessionRotateAtContextPercent(config.sessionRotateAtContextPercent);
   const stateDir = path.resolve(asString(config.stateDir, "") || defaultStateDir(agent.companyId, agent.id));
   await fs.mkdir(stateDir, { recursive: true });
 
@@ -2528,6 +2532,7 @@ async function buildRuntime(input: {
     fastMode,
     timeoutSec,
     timeoutResolution,
+    sessionRotateAtContextPercent,
     sessionKey,
     fingerprint,
     agentCommand,
@@ -3035,6 +3040,120 @@ async function buildPrompt(ctx: AdapterExecutionContext, resumedSession: boolean
 
 async function emitAcpxLog(ctx: AdapterExecutionContext, payload: Record<string, unknown>) {
   await ctx.onLog("stdout", `${JSON.stringify(payload)}\n`);
+}
+
+/** Bound on the provider failure title carried into the run result message. */
+export const ACPX_SESSION_FAILURE_TITLE_MAX_CHARS = 300;
+/** Bound on the provider failure details carried into the run log. */
+export const ACPX_SESSION_FAILURE_DETAILS_MAX_CHARS = 2_000;
+
+export interface AcpxTerminalSessionFailureSummary {
+  category: string;
+  title: string | null;
+  details: string | null;
+}
+
+function cleanAcpxSessionFailureText(value: unknown, maxChars: number): string | null {
+  if (typeof value !== "string") return null;
+  // Strip control characters (the acpx runtime already caps at 4 KiB) and
+  // fold whitespace so the text sits on one log line.
+  const cleaned = value.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "").replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+  return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned;
+}
+
+/**
+ * Reduce the typed failure an ACP agent reported at the end of a turn to the
+ * bounded, single-line shape that goes into the run result and the run log.
+ * Returns null when no typed failure was reported.
+ */
+export function summarizeAcpxTerminalSessionFailure(
+  failure: AcpxTerminalSessionFailure | null | undefined,
+): AcpxTerminalSessionFailureSummary | null {
+  if (!failure || typeof failure.category !== "string" || !failure.category.trim()) return null;
+  return {
+    category: failure.category.trim(),
+    title: cleanAcpxSessionFailureText(failure.title, ACPX_SESSION_FAILURE_TITLE_MAX_CHARS),
+    details: cleanAcpxSessionFailureText(failure.details, ACPX_SESSION_FAILURE_DETAILS_MAX_CHARS),
+  };
+}
+
+/**
+ * Append the provider's failure title to the runtime's generic terminal error
+ * ("ACP agent reported a terminal limit failure." becomes "ACP agent reported
+ * a terminal limit failure: Claude is temporarily rate limited."). Leaves the
+ * message alone when there is no title or it is already part of the message.
+ */
+export function withAcpxTerminalSessionFailureTitle(
+  message: string | null,
+  failure: AcpxTerminalSessionFailureSummary | null,
+): string | null {
+  const title = failure?.title;
+  if (!title) return message;
+  if (!message) return title;
+  if (message.includes(title)) return message;
+  const base = message.replace(/[.\s]+$/, "");
+  return `${base}: ${title}`;
+}
+
+/**
+ * Default context-usage percentage at or above which a persistent ACP session
+ * is rotated after the turn. Interactive Claude Code compacts proactively while
+ * there is headroom; a persistent Paperclip session resumed across runs only
+ * finds out it is too big when the provider refuses the prompt, and by then the
+ * compaction request itself is the size of the context window. Rotating at 70%
+ * keeps every run well inside the window; the continuation context (windowed
+ * history plus the rolling summary) carries the state into the fresh session.
+ */
+export const DEFAULT_ACPX_SESSION_ROTATE_AT_CONTEXT_PERCENT = 70;
+
+/** adapterConfig.sessionRotateAtContextPercent: 0 disables, otherwise 1..100. */
+export function normalizeSessionRotateAtContextPercent(value: unknown): number {
+  const n = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  if (!Number.isFinite(n)) return DEFAULT_ACPX_SESSION_ROTATE_AT_CONTEXT_PERCENT;
+  if (n <= 0) return 0;
+  return Math.min(100, Math.round(n));
+}
+
+/**
+ * Provider wording for a prompt that no longer fits the context window. The
+ * agent reports it as a `request` failure ("Prompt is too long", optionally
+ * with a failed automatic compaction appended), so the category alone cannot
+ * identify it.
+ */
+export const ACPX_PROMPT_TOO_LONG_PATTERN =
+  /prompt is too long|prompt too long|exceeds? (?:the )?(?:model'?s? )?(?:maximum )?context|context (?:window|length) (?:is )?exceeded|too many (?:total )?tokens|input length and `max_tokens` exceed/i;
+
+export function isAcpxPromptTooLongFailure(failure: AcpxTerminalSessionFailureSummary | null): boolean {
+  if (!failure) return false;
+  return ACPX_PROMPT_TOO_LONG_PATTERN.test(`${failure.title ?? ""}\n${failure.details ?? ""}`);
+}
+
+export interface AcpxSessionRotationDecision {
+  rotate: boolean;
+  /** Context usage in percent when both numbers were reported, else null. */
+  percent: number | null;
+}
+
+/**
+ * Decide whether the session should be rotated after this turn from the last
+ * `usage_update` the agent reported (used tokens vs. context window size).
+ */
+export function shouldRotateAcpxSession(input: {
+  used: number | null;
+  size: number | null;
+  thresholdPercent: number;
+}): AcpxSessionRotationDecision {
+  const { used, size, thresholdPercent } = input;
+  if (typeof used !== "number" || typeof size !== "number" || !Number.isFinite(used) || !Number.isFinite(size) || size <= 0) {
+    return { rotate: false, percent: null };
+  }
+  // Decide on the exact ratio; the rounded percent is for reporting only, so
+  // 69.5% is reported as 70 but does not rotate at a 70% threshold.
+  const ratio = (Math.max(0, used) / size) * 100;
+  const percent = Math.round(ratio);
+  if (thresholdPercent <= 0) return { rotate: false, percent };
+  return { rotate: ratio >= thresholdPercent, percent };
 }
 
 /**
@@ -4019,6 +4138,10 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       let processIdentitySink!: AcpxProcessIdentitySink;
       let resumedSession = false;
       let clearSession = false;
+      // Set after the turn when the persistent session is rotated (prompt too
+      // long, or context usage past the rotation threshold). Read by the reuse
+      // decision so the oversized conversation is never saved warm.
+      let rotateSession = false;
       let referencedProjectStagingFailuresField:
         | { referencedProjectStagingFailures: Array<{ projectId: string; error: string }> }
         | Record<string, never> = {};
@@ -4073,6 +4196,10 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       // (the cancel-before-close order). The turn wrapper assigns it in `turnStart`.
       let activeTurn: AcpRuntimeTurn | null = null;
       let terminalFailureClassification: AcpxTerminalFailureClassification | null = null;
+      // The typed failure the ACP agent reported for this turn (category plus the
+      // provider's own title/details), kept so the run result and the run log can
+      // say WHICH limit/access/service failure it was, not just the category.
+      let terminalSessionFailure: AcpxTerminalSessionFailure | null = null;
       // How the settlement `endSession` step must release the runtime for the path
       // this run took. Each exit path that acquired the runtime records it before it
       // returns; a build or create-runtime failure never registers the runtime, so
@@ -4663,6 +4790,9 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         currentOutputChunk = [];
       };
       let eventBreakdown: AcpRuntimeUsageBreakdown | null = null;
+      // Last reported context usage (tokens used vs. context window size).
+      let contextUsedTokens: number | null = null;
+      let contextWindowTokens: number | null = null;
       let eventCostUsd: number | null = null;
       // The turn-local state the sequence steps share. `promptBuild` sets the
       // prompt, `preTurnUsage` sets the pre-turn status, `turnStart` sets the
@@ -4754,14 +4884,18 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           timeoutMs: startTimeoutMs,
           signal,
           // The callback belongs to this turn, including when a runtime is reused.
-          // Raw provider text must never enter the result or the run log.
-          ...(deps.classifyTerminalSessionFailure
-            ? {
-                onTerminalSessionFailure: (failure: AcpxTerminalSessionFailure) => {
-                  terminalFailureClassification = deps.classifyTerminalSessionFailure!(failure, new Date(now()));
-                },
-              }
-            : {}),
+          // The failure is kept for the result message and the run log (title and
+          // details are bounded and control-stripped by
+          // summarizeAcpxTerminalSessionFailure before either), because the
+          // runtime's own error names only the category ("terminal limit
+          // failure") and an operator cannot tell a rate limit from an
+          // exhausted context or a spent usage window without the title.
+          onTerminalSessionFailure: (failure: AcpxTerminalSessionFailure) => {
+            terminalSessionFailure = failure;
+            if (deps.classifyTerminalSessionFailure) {
+              terminalFailureClassification = deps.classifyTerminalSessionFailure(failure, new Date(now()));
+            }
+          },
         });
         activeTurn = turn;
         // A latched sandbox duplex-channel loss otherwise has no way to reach
@@ -4859,6 +4993,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             if (event.type === "status" && event.tag === "usage_update") {
               eventBreakdown = event.breakdown ?? eventBreakdown;
               eventCostUsd = usdCostAmount(event.cost) ?? eventCostUsd;
+              if (typeof event.used === "number" && Number.isFinite(event.used)) contextUsedTokens = event.used;
+              if (typeof event.size === "number" && Number.isFinite(event.size)) contextWindowTokens = event.size;
             }
             await emitRuntimeEvent(ctx, event, toolTitles, prepared.coalescePlaceholderToolUpdates);
           }
@@ -4939,6 +5075,41 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         const sessionUnavailable = terminal.status === "failed" &&
           terminal.error.detailCode === "SESSION_RESUME_REQUIRED";
         if (sessionUnavailable) clearSession = true;
+        // Session rotation (persistent mode only). Reactive: the provider refused
+        // the prompt as too long, so resuming this conversation can only fail
+        // again. Proactive: context usage after the turn is at or above the
+        // rotation threshold, so rotate while there is headroom instead of
+        // depending on a compaction request that may never fit the rate limit.
+        // Both clear Paperclip's stored session, discard the acpx record (or
+        // it would be reused for the same task key) and skip the warm save.
+        const promptTooLong = !timedOut && !channelLost && terminal.status === "failed"
+          && isAcpxPromptTooLongFailure(summarizeAcpxTerminalSessionFailure(terminalSessionFailure));
+        const contextRotation = prepared.mode === "persistent" && !timedOut && !channelLost
+          ? shouldRotateAcpxSession({
+              used: contextUsedTokens,
+              size: contextWindowTokens,
+              thresholdPercent: prepared.sessionRotateAtContextPercent,
+            })
+          : { rotate: false, percent: null };
+        rotateSession = prepared.mode === "persistent" && (promptTooLong || contextRotation.rotate);
+        const sessionRotation = rotateSession
+          ? {
+              reason: promptTooLong ? "prompt_too_long" : "context_threshold",
+              contextUsedTokens,
+              contextWindowTokens,
+              contextPercent: contextRotation.percent,
+              thresholdPercent: prepared.sessionRotateAtContextPercent,
+            }
+          : null;
+        if (sessionRotation) {
+          clearSession = true;
+          await ctx.onLog(
+            "stderr",
+            promptTooLong
+              ? "[paperclip] Rotating the ACP session: the provider refused the prompt as too long; the next run starts a fresh conversation from the continuation context.\n"
+              : `[paperclip] Rotating the ACP session: context usage ${contextUsedTokens}/${contextWindowTokens} tokens (${contextRotation.percent}%) is at or above the ${prepared.sessionRotateAtContextPercent}% rotation threshold (adapterConfig.sessionRotateAtContextPercent); the next run starts a fresh conversation from the continuation context.\n`,
+          );
+        }
         // Saving a conversation is independent from certifying tool outcomes.
         // Its next turn receives history, not a replay of pending tool calls.
         preserveInterruptedSession = ctx.signal?.aborted === true && !forcedStop && !timedOut && !channelLost
@@ -4967,27 +5138,37 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               : failedTurn
                 ? `paperclip turn ${terminal.status}`
                 : "paperclip completed turn cleanup",
-          discardPersistentState: sessionUnavailable || (terminal.status === "cancelled" && !preserveInterruptedSession) || timedOut || channelLost,
-          dropWarmEntry: false,
+          discardPersistentState: rotateSession || sessionUnavailable || (terminal.status === "cancelled" && !preserveInterruptedSession) || timedOut || channelLost,
+          dropWarmEntry: rotateSession,
           recordCloseError: false,
           cancelTurnReason: null,
           skipRemoteClose: channelLost,
         };
 
+        const sessionFailure = !timedOut && !channelLost && terminal.status === "failed"
+          ? summarizeAcpxTerminalSessionFailure(terminalSessionFailure)
+          : null;
         const errorMessage = timedOut
           ? formatAdapterExecutionTimeoutErrorMessage(prepared.timeoutResolution)
           : channelLost
             ? channelLostMessage
-            : resultErrorMessage(terminal);
+            : withAcpxTerminalSessionFailureTitle(resultErrorMessage(terminal), sessionFailure);
         const terminalStopReason = terminal.status === "failed" ? terminal.error.message : terminal.stopReason;
         const classifiedFailure = !timedOut && !channelLost && terminal.status === "failed"
           ? terminalFailureClassification
           : null;
+        if (sessionFailure) {
+          // One structured line with the provider's wording, so the run log
+          // answers "which limit?" without digging through the child stderr.
+          await emitAcpxLog(ctx, { type: "acpx.session_failure", ...sessionFailure });
+        }
         await emitAcpxLog(ctx, {
           type: turnSucceeded ? "acpx.result" : "acpx.error",
           summary: channelLost ? "duplex_channel_lost" : terminal.status,
           stopReason: terminalStopReason,
           message: errorMessage,
+          ...(sessionFailure ? { sessionFailure } : {}),
+          ...(sessionRotation ? { sessionRotation } : {}),
         });
         // The one clean-completion path clears the run failure flag; every other
         // path keeps it set, so the run root span closes with error status. A
@@ -5208,7 +5389,9 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // credential stays valid and the decision discards (close-and-relaunch). The
         // sandbox lane saves its staged files, which carry no credential.
         reuseCandidate: (slots, cause) => {
-          const clean = cause === null;
+          // A rotated session must not be saved warm either: the next run would
+          // find the runtime by task key and resume the oversized conversation.
+          const clean = cause === null && !rotateSession;
           if (prepared.processSessionBridge) {
             // Sandbox lane: the staged files are the reuse. Save only after a clean
             // turn and only when the run holds a staged runtime.

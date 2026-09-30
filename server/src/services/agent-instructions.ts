@@ -1,7 +1,32 @@
 import fs from "node:fs/promises";
+import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { notFound, unprocessable } from "../errors.js";
 import { resolveHomeAwarePath, resolvePaperclipInstanceRoot } from "../home-paths.js";
+
+/**
+ * Canonicalize a filesystem path string by resolving any symlinks, so two
+ * strings that refer to the same inode through a symlink compare equal.
+ *
+ * The managed-instructions recovery logic compares a STORED path (e.g.
+ * `agents.adapter_config.instructionsRootPath`, written at the time the
+ * bundle was created — possibly when `os.homedir()` resolved to a symlinked
+ * `~/.paperclip`) against a RUNTIME-COMPUTED `resolveManagedInstructionsRoot`
+ * (which honors PAPERCLIP_HOME and may produce a canonical workspace path
+ * for the same physical directory). With a plain `path.resolve()` comparison
+ * those two strings differ even when they point at identical inodes, and we
+ * end up emitting `Recovered managed instructions from disk at <canonical>;
+ * ignoring stale configured root <symlink>` on every recovery sweep.
+ *
+ * `realpathSync` is the canonical way to fix this. We guard it with
+ * `existsSync` to stay safe against stored config values that point at
+ * paths the user has since removed (those just fall through to the lexical
+ * `path.resolve` result, unchanged behavior from before).
+ */
+function realpathIfExists(p: string): string {
+  if (!existsSync(p)) return p;
+  try { return realpathSync(p); } catch { return p; }
+}
 
 const ENTRY_FILE_DEFAULT = "AGENTS.md";
 const MODE_KEY = "instructionsBundleMode";
@@ -321,8 +346,15 @@ async function recoverManagedBundleState(agent: AgentLike, state: BundleState): 
 
   if (state.mode === "external") return state;
 
-  const resolvedConfiguredRoot = path.resolve(state.rootPath);
-  const configuredRootMatchesManaged = resolvedConfiguredRoot === managedRootPath;
+  // Realpath both sides so a stored symlinked `~/.paperclip/...` value
+  // matches the canonical `<workspace>/.paperclip/...` form returned by
+  // resolveManagedInstructionsRoot() when PAPERCLIP_HOME is set to a
+  // path that goes through a symlink. Without this, the equality check
+  // below fires its "stale configured root" warning on every recovery
+  // sweep even though both strings refer to the same inode.
+  const resolvedConfiguredRoot = realpathIfExists(path.resolve(state.rootPath));
+  const realManagedRoot = realpathIfExists(managedRootPath);
+  const configuredRootMatchesManaged = resolvedConfiguredRoot === realManagedRoot;
   const hasEntryMismatch = recoveredEntryFile !== state.entryFile;
 
   if (configuredRootMatchesManaged && !hasEntryMismatch) {

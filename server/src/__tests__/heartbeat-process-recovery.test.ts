@@ -1691,6 +1691,38 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
   });
 
+  it("clears every earlier settled no-replay hold on the task when one execution is reconciled", async () => {
+    const { companyId, issueId, runId } = await seedRunFixture({ agentStatus: "idle", runStatus: "failed" });
+    const olderRunId = randomUUID();
+    const hold = (id: string) => ({
+      companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "resolved", outcome: "blocked",
+      ownerType: "board", cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${id}`,
+      evidence: { runId: id, automaticRecovery: { policy: "preserve_without_replay_v1", runId: id, replay: "blocked" } },
+      nextAction: "Automatic recovery stopped.", resolvedAt: new Date(),
+    });
+    const [older] = await db.insert(issueRecoveryActions).values(hold(olderRunId)).returning();
+    const [newer] = await db.insert(issueRecoveryActions).values(hold(runId)).returning();
+    expect(await getExecutionBlocker(db, companyId, issueId)).toMatchObject({ recoveryActionId: newer!.id });
+
+    const { markExecutionReconciliation } = await import("../services/execution-recovery-resolution.js");
+    await markExecutionReconciliation(db, newer!, {
+      runId, providerStopped: true, actionOutcome: "not_performed",
+      outcomeEvidence: "Operator verified that the provider never started work.",
+    }, "user:test");
+
+    // Neither the reconciled record nor the stale earlier one may refuse the continuation.
+    expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
+    const [reconciled] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, newer!.id));
+    expect(reconciled!.evidence.automaticRecovery).toBeUndefined();
+    expect(reconciled!.evidence.executionReconciliation).toMatchObject({ runId, actionOutcome: "not_performed" });
+    const [superseded] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, older!.id));
+    expect(superseded!.status).toBe("resolved");
+    expect(superseded!.evidence.automaticRecovery).toBeUndefined();
+    expect(superseded!.evidence.executionReconciliation).toBeUndefined();
+    expect(superseded!.evidence.supersededAutomaticRecovery).toMatchObject({ runId: olderRunId, replay: "blocked" });
+    expect(superseded!.evidence.supersededByReconciliationActionId).toBe(newer!.id);
+  });
+
   it("keeps an unsafe Stop blocked when recovery sees a deferred human comment", async () => {
     const { companyId, agentId, issueId, runId } = await seedStrandedIssueFixture({
       status: "in_progress", runStatus: "cancelled",

@@ -28,6 +28,11 @@ export function legacyExecutionNeedsReconciliation(
   if (hasConversationContinuationPolicy(run.resultJson)) return false;
   // Productive turn-budget continuation is not a failed provider session.
   if (normalizeMaxTurnStopReason(run.resultJson?.stopReason) ?? normalizeMaxTurnStopReason(run.errorCode)) return false;
+  // A run the admission gate cancelled because the task already carries an
+  // execution hold never reached a provider. It must not open a second hold
+  // of its own, or every retry would re-create and re-settle a fresh
+  // reconciliation record for the task it was refused on.
+  if (run.status === "cancelled" && run.errorCode === "execution_reconciliation_required") return false;
   const evidence = run.resultJson?.executionRecovery as
     Record<string, unknown> | undefined;
   if (run.status === "cancelled" && evidence?.kind === "interrupted"

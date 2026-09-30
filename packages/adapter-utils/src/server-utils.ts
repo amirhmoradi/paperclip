@@ -2470,6 +2470,16 @@ function renderPaperclipWakePromptBody(
         : "History is complete through the coverage cursor. Prefer source messages over summaries.",
       "humanResponses contains server-verified user answers and decisions; apply each only to its question or approval scope.");
     const { interactionOutcomes, completedActions, completedWork, recoveryOutcomes, ...requestContext } = continuation;
+    if (continuation.coverage.kind === "summary_plus_recent") {
+      const omitted = continuation.history?.omittedMessageCount ?? 0;
+      lines.push("",
+        `Older history is compacted: ${omitted} earlier message(s) are not included in full. \`history.index\` lists the most recent omitted messages by id with a short preview. The "Issue continuation summary" section carries the rolling Conversation Summary${continuation.coverage.summaryThroughCommentId ? ` covering comments through ${continuation.coverage.summaryThroughCommentId}` : ""}; it is a summary, not certified message coverage.`,
+        `When exact wording of an omitted message matters, fetch it: GET /api/issues/${continuation.issueId}/comments?after=<comment id>&order=asc&limit=<n>.`);
+    }
+    if (continuation.coverage.kind === "summary_plus_recent" || continuation.messages.length >= 15) {
+      lines.push("",
+        `Before you finish this run, refresh the rolling Conversation Summary so the next run can start from it: PUT /api/issues/${continuation.issueId}/continuation-summary/conversation with JSON {"conversationSummary": "..."} (at most ${5_000} characters). Write, in your own words, what was decided, what was delivered and where, what remains, and open questions. Replace the previous summary entirely; the server records the comment cursor it covers.`);
+    }
     const encodeData = (data: unknown) => markdownFencedText(JSON.stringify(data, (_key, value) =>
       typeof value === "string" ? value.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "") : value,
     ).replace(/</g, "\\u003c").replace(/>/g, "\\u003e"));

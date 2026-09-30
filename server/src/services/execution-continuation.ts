@@ -1,4 +1,5 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { readIssueConversationSummary } from "./issue-continuation-summary.js";
 import { z } from "zod";
 import {
   agentWakeupRequests,
@@ -105,6 +106,17 @@ export async function currentContinuationOrigins(
 }
 
 /** Re-read task scope at dispatch, including messages already delivered to an earlier provider session. */
+/**
+ * Full-history windowing. Everything before the window is compacted into the
+ * rolling Conversation Summary (when the agent has written one) plus an index
+ * of the most recent omitted messages, so prompt size stops growing with the
+ * thread while exact wording stays one API call away.
+ */
+export const CONTINUATION_WINDOW_MAX_MESSAGES = 20;
+export const CONTINUATION_WINDOW_MAX_CHARS = 24_000;
+export const CONTINUATION_HISTORY_INDEX_MAX_ENTRIES = 100;
+const CONTINUATION_HISTORY_PREVIEW_CHARS = 120;
+
 export async function buildExecutionContinuation(input: {
   db: Db;
   companyId: string;
@@ -206,7 +218,7 @@ export async function buildExecutionContinuation(input: {
   // Missing source rows cannot silently become a claim of complete context.
   if (originCommentIds.some((id) => !rows.some((row) => row.id === id)))
     throw new Error("continuation_source_context_missing");
-  const messages = rows.map((row) => {
+  const history = rows.map((row) => {
     const safe = input.exposeLowTrustRaw
       ? row
       : sanitizeQuarantinedCommentForHigherTrust(row);
@@ -224,6 +236,60 @@ export async function buildExecutionContinuation(input: {
       sourceTrust: row.sourceTrust,
     };
   });
+  const latestRequest = history.findLast(
+    (row) =>
+      row.authorType === "user" && !row.createdByRunId && !row.deleted && row.body.trim().length > 0,
+  );
+  // Messages that must always travel in full, whatever the window: the
+  // originating requests, the latest human direction, and anything a pending
+  // interaction still refers to.
+  const pinnedIds = new Set<string>([
+    ...originCommentIds,
+    ...(latestRequest ? [latestRequest.id] : []),
+    ...interactions
+      .filter((row) => row.status === "pending")
+      .flatMap((row) => [
+        ...(row.sourceCommentId ? [row.sourceCommentId] : []),
+        ...(Array.isArray(row.originCommentIds) ? row.originCommentIds : []),
+      ]),
+  ]);
+  const summaryCursorId = readIssueConversationSummary(input.summary)?.throughCommentId ?? null;
+  const summaryCursorIndex = summaryCursorId
+    ? history.findIndex((row) => row.id === summaryCursorId)
+    : -1;
+  // Deliver everything after the summary cursor, bounded from the newest end
+  // by message count and body size; the summary stands in for the rest.
+  let windowStart = summaryCursorIndex + 1;
+  let count = 0;
+  let chars = 0;
+  let cursor = history.length;
+  while (cursor > windowStart) {
+    const size = history[cursor - 1]!.body.length;
+    if (count >= CONTINUATION_WINDOW_MAX_MESSAGES) break;
+    if (count > 0 && chars + size > CONTINUATION_WINDOW_MAX_CHARS) break;
+    count += 1;
+    chars += size;
+    cursor -= 1;
+  }
+  windowStart = cursor;
+  const messages = history.filter(
+    (row, index) => index >= windowStart || pinnedIds.has(row.id),
+  );
+  const omitted = history.filter(
+    (row, index) => index < windowStart && !pinnedIds.has(row.id),
+  );
+  const historyIndex = omitted
+    .slice(-CONTINUATION_HISTORY_INDEX_MAX_ENTRIES)
+    .map((row) => ({
+      id: row.id,
+      authorType: row.authorType,
+      authorId: row.authorId,
+      createdAt: row.createdAt,
+      deleted: row.deleted,
+      preview: row.deleted
+        ? ""
+        : row.body.replace(/\s+/g, " ").trim().slice(0, CONTINUATION_HISTORY_PREVIEW_CHARS),
+    }));
   const previousRun = input.previousContextRunId
     ? (
         await db
@@ -264,10 +330,6 @@ export async function buildExecutionContinuation(input: {
           ),
         }
       : undefined;
-  const latestRequest = messages.findLast(
-    (row) =>
-      row.authorType === "user" && !row.createdByRunId && !row.deleted && row.body.trim().length > 0,
-  );
   const priorRuns = await db
     .select({ id: heartbeatRuns.id, result: heartbeatRuns.resultJson, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, runtimeMode: heartbeatRuns.runtimeMode, retryOfRunId: heartbeatRuns.retryOfRunId })
     .from(heartbeatRuns)
@@ -407,10 +469,27 @@ export async function buildExecutionContinuation(input: {
     unresolvedInteractionIds: interactions
       .filter((row) => row.status === "pending")
       .map((row) => row.id),
-    coverage: {
-      kind: "full_task_history",
-      throughCommentId: messages.at(-1)?.id ?? null,
-      summaryThroughCommentId: null,
-    },
+    ...(omitted.length > 0
+      ? {
+          history: {
+            omittedMessageCount: omitted.length,
+            indexedMessageCount: historyIndex.length,
+            index: historyIndex,
+          },
+        }
+      : {}),
+    coverage:
+      omitted.length > 0
+        ? {
+            kind: "summary_plus_recent",
+            throughCommentId: history.at(-1)?.id ?? null,
+            summaryThroughCommentId: summaryCursorIndex >= 0 ? summaryCursorId : null,
+            windowStartCommentId: history[windowStart]?.id ?? null,
+          }
+        : {
+            kind: "full_task_history",
+            throughCommentId: history.at(-1)?.id ?? null,
+            summaryThroughCommentId: null,
+          },
   };
 }

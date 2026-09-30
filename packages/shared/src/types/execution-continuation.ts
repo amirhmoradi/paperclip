@@ -55,9 +55,31 @@ export interface ExecutionContinuationEnvelope {
   }>;
   unresolvedInteractionIds: string[];
   coverage: {
-    kind: "full_task_history" | "task_history_delta";
+    kind: "full_task_history" | "task_history_delta" | "summary_plus_recent";
     baseRunId?: string;
     throughCommentId: string | null;
-    summaryThroughCommentId: null;
+    /** Newest comment the rolling Conversation Summary claims to cover. */
+    summaryThroughCommentId: string | null;
+    /** First message delivered in full when the history was windowed. */
+    windowStartCommentId?: string | null;
+  };
+  /**
+   * Present when older messages were left out of `messages`. The most recent
+   * omitted messages are indexed by id so a run can fetch exact wording from
+   * the issue comments API when it matters; the rolling Conversation Summary
+   * in the continuation summary document covers everything before
+   * `coverage.summaryThroughCommentId`.
+   */
+  history?: {
+    omittedMessageCount: number;
+    indexedMessageCount: number;
+    index: Array<{
+      id: string;
+      authorType: string;
+      authorId: string | null;
+      createdAt: string;
+      deleted: boolean;
+      preview: string;
+    }>;
   };
 }

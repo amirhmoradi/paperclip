@@ -4,7 +4,7 @@ import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } 
 import { persistActivity } from "./activity-log.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { logger } from "../middleware/logger.js";
-import { and, eq, inArray, isNull, not, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, not, or, sql } from "drizzle-orm";
 import {
   chatActions,
   environmentLeases,
@@ -195,6 +195,28 @@ export async function markExecutionReconciliation(
       and(
         eq(issueRecoveryActions.companyId, action.companyId),
         eq(issueRecoveryActions.id, action.id),
+      ),
+    );
+  // Earlier automatic no-replay dispositions on the same task were settled
+  // for runs that never got past the hold this decision just cleared. The
+  // blocker query selects the newest hold, so leaving them in place would
+  // refuse the reconciled continuation one stale record at a time. Keep the
+  // original disposition for the audit trail under a key the hold ignores.
+  await db
+    .update(issueRecoveryActions)
+    .set({
+      evidence: sql`(${issueRecoveryActions.evidence} - 'automaticRecovery') || jsonb_build_object(
+        'supersededAutomaticRecovery', ${issueRecoveryActions.evidence}->'automaticRecovery',
+        'supersededByReconciliationActionId', ${action.id}::text
+      )`,
+    })
+    .where(
+      and(
+        eq(issueRecoveryActions.companyId, action.companyId),
+        eq(issueRecoveryActions.sourceIssueId, action.sourceIssueId),
+        ne(issueRecoveryActions.id, action.id),
+        eq(issueRecoveryActions.status, "resolved"),
+        sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
       ),
     );
 }

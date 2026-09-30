@@ -20346,6 +20346,26 @@ export function heartbeatService(
           agentId: agent.id,
         })
       ) {
+        // A blocked task that still carries an execution hold must not be
+        // re-claimed by a routine wake. Claiming it would move the task back
+        // to in_progress, start a run the admission gate is going to refuse,
+        // and leave a fresh settled hold behind on every heartbeat. Refuse
+        // through the same gate instead so the task stays parked until the
+        // hold is reconciled.
+        if (
+          issueContext.status === "blocked" &&
+          (await getExecutionBlocker(db, agent.companyId, issueId))
+        ) {
+          const staleness = await runDispatch.cancelStaleQueuedRun({
+            runId: run.id,
+            companyId: run.companyId,
+            expectedStatus: "running",
+          });
+          if (staleness.outcome === "cancelled") {
+            applyRunDispatchPostCommitEffects(staleness.postCommitEffects);
+            return;
+          }
+        }
         try {
           await issuesSvc.checkout(
             issueId,

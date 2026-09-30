@@ -18,6 +18,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
+import { setIssueConversationSummary, ISSUE_CONVERSATION_SUMMARY_MAX_CHARS } from "../services/issue-continuation-summary.js";
 import {
   and,
   asc,
@@ -9809,6 +9810,56 @@ export function issueRoutes(
     });
     res.json(docs);
   });
+
+  // Rolling, agent-authored summary of the task conversation. Long threads are
+  // delivered to runs as this summary plus a recent window, so agents refresh
+  // it before finishing a run; the server records the comment cursor it covers.
+  router.put(
+    "/issues/:id/continuation-summary/conversation",
+    validate(
+      z.object({
+        conversationSummary: z.string().trim().min(1).max(ISSUE_CONVERSATION_SUMMARY_MAX_CHARS),
+      }).strict(),
+    ),
+    async (req, res) => {
+      const id = req.params.id as string;
+      const existing = await getAccessibleResource(req, res, svc.getById(id), "Issue not found");
+      if (!existing) return;
+      if (!(await assertIssueReadAllowed(req, res, existing))) return;
+      if (await assertLowTrustControlPlaneDenied(req, res, existing.companyId, existing)) return;
+      if (req.actor.type === "agent") {
+        const boundaryDecision = await decideIssueAccess(req, existing, "issue:mutate");
+        if (!boundaryDecision.allowed) {
+          await denyIssueWrite(req, res, existing, issueWriteDenialCodeForDecision(boundaryDecision));
+          return;
+        }
+        if (!requireAgentRunId(req, res)) return;
+      }
+      const actor = getActorInfo(req);
+      try {
+        const result = await setIssueConversationSummary({
+          db,
+          companyId: existing.companyId,
+          issueId: existing.id,
+          text: req.body.conversationSummary,
+          createdByAgentId: actor.agentId ?? null,
+          createdByUserId: req.actor.type === "board" ? (req.actor.userId ?? null) : null,
+          createdByRunId: actor.runId ?? null,
+        });
+        res.json({
+          issueId: existing.id,
+          throughCommentId: result.throughCommentId,
+          document: result.document,
+        });
+      } catch (error) {
+        const code = error instanceof Error ? error.message : "";
+        if (code === "conversation_summary_unsupported_for_conversations") {
+          throw conflict("Conversation issues keep their own history; a rolling summary is not used.");
+        }
+        throw error;
+      }
+    },
+  );
 
   router.get("/issues/:id/documents/:key", async (req, res) => {
     const id = req.params.id as string;

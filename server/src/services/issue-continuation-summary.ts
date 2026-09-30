@@ -1,13 +1,54 @@
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { documents, issueDocuments, issues } from "@paperclipai/db";
+import { documents, issueComments, issueDocuments, issues } from "@paperclipai/db";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, type SourceTrustMetadata } from "@paperclipai/shared";
 import { documentService } from "./documents.js";
 
 export { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY };
 export const ISSUE_CONTINUATION_SUMMARY_TITLE = "Continuation Summary";
-export const ISSUE_CONTINUATION_SUMMARY_MAX_BODY_CHARS = 8_000;
+export const ISSUE_CONTINUATION_SUMMARY_MAX_BODY_CHARS = 14_000;
 const SUMMARY_SECTION_MAX_CHARS = 1_200;
+/**
+ * Rolling, agent-authored summary of the task conversation. It is the
+ * compaction layer for long threads: the continuation envelope delivers only
+ * the recent message window in full and relies on this section for what came
+ * before. The cursor marker records the newest comment the summary covers.
+ */
+export const ISSUE_CONVERSATION_SUMMARY_HEADING = "Conversation Summary";
+export const ISSUE_CONVERSATION_SUMMARY_MAX_CHARS = 5_000;
+const CONVERSATION_SUMMARY_CURSOR_RE =
+  /<!--\s*paperclip:conversation-summary-through\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s*-->/i;
+
+export type IssueConversationSummary = {
+  text: string;
+  throughCommentId: string | null;
+};
+
+function conversationSummaryCursorMarker(throughCommentId: string | null) {
+  return throughCommentId ? `<!-- paperclip:conversation-summary-through ${throughCommentId} -->` : null;
+}
+
+/** Reads the rolling Conversation Summary and its coverage cursor from a summary body. */
+export function readIssueConversationSummary(body: string | null | undefined): IssueConversationSummary | null {
+  const section = extractMarkdownSection(body, ISSUE_CONVERSATION_SUMMARY_HEADING, ISSUE_CONVERSATION_SUMMARY_MAX_CHARS + 200);
+  if (!section) return null;
+  const cursor = CONVERSATION_SUMMARY_CURSOR_RE.exec(section)?.[1]?.toLowerCase() ?? null;
+  const text = section.replace(CONVERSATION_SUMMARY_CURSOR_RE, "").trim();
+  if (!text) return null;
+  return { text: truncateText(text, ISSUE_CONVERSATION_SUMMARY_MAX_CHARS), throughCommentId: cursor };
+}
+
+function renderConversationSummarySection(summary: IssueConversationSummary | null | undefined) {
+  if (!summary) return [];
+  const marker = conversationSummaryCursorMarker(summary.throughCommentId);
+  return [
+    `## ${ISSUE_CONVERSATION_SUMMARY_HEADING}`,
+    "",
+    ...(marker ? [marker] : []),
+    truncateText(summary.text, ISSUE_CONVERSATION_SUMMARY_MAX_CHARS),
+    "",
+  ];
+}
 const PATH_CANDIDATE_RE = /(?:^|[\s`"'(])((?:server|ui|packages|doc|scripts|\.github)\/[A-Za-z0-9._/-]+)/g;
 const WAITING_FOR_REVIEW_OR_APPROVAL_RE =
   /\bwait(?:ing)? for\b.{0,160}\b(?:review(?:er)?(?: feedback)?|approval|board|human|user|operator)\b/i;
@@ -69,13 +110,17 @@ function readResultSummary(resultJson: Record<string, unknown> | null | undefine
   );
 }
 
-function extractMarkdownSection(markdown: string | null | undefined, heading: string) {
+function extractMarkdownSection(
+  markdown: string | null | undefined,
+  heading: string,
+  maxChars = SUMMARY_SECTION_MAX_CHARS,
+) {
   if (!markdown) return null;
   const escaped = heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const re = new RegExp(`^##\\s+${escaped}\\s*$([\\s\\S]*?)(?=^##\\s+|(?![\\s\\S]))`, "im");
   const match = re.exec(markdown);
   const section = match?.[1]?.trim();
-  return section ? truncateText(section, SUMMARY_SECTION_MAX_CHARS) : null;
+  return section ? truncateText(section, maxChars) : null;
 }
 
 function extractPathCandidates(...texts: Array<string | null | undefined>) {
@@ -138,8 +183,14 @@ export function buildContinuationSummaryMarkdown(input: {
   run: RunSummaryInput;
   agent: AgentSummaryInput;
   previousSummaryBody?: string | null;
+  /** Defaults to the section carried by `previousSummaryBody`, so a refresh never drops it. */
+  conversationSummary?: IssueConversationSummary | null;
 }) {
   const { issue, run, agent } = input;
+  const conversationSummary =
+    input.conversationSummary === undefined
+      ? readIssueConversationSummary(input.previousSummaryBody)
+      : input.conversationSummary;
   const resultSummary = readResultSummary(run.resultJson);
   const recentActions = [
     `Run \`${run.id}\` finished with status \`${run.status}\`${run.finishedAt ? ` at ${run.finishedAt.toISOString()}` : ""}.`,
@@ -173,6 +224,7 @@ export function buildContinuationSummaryMarkdown(input: {
     "",
     acceptanceCriteria,
     "",
+    ...renderConversationSummarySection(conversationSummary),
     "## Recent Concrete Actions",
     "",
     bulletList(recentActions, "No recent actions captured."),
@@ -282,4 +334,69 @@ export async function refreshIssueContinuationSummary(input: {
     createdByRunId: run.id,
   });
   return result.document;
+}
+
+/**
+ * Records the agent-authored rolling Conversation Summary on the issue's
+ * continuation summary document. The cursor is the newest live comment at
+ * write time, so the next run can deliver only what the summary does not
+ * cover. Every other section of the document is preserved.
+ */
+export async function setIssueConversationSummary(input: {
+  db: Db;
+  companyId: string;
+  issueId: string;
+  text: string;
+  createdByAgentId?: string | null;
+  createdByUserId?: string | null;
+  createdByRunId?: string | null;
+}) {
+  const { db, companyId, issueId } = input;
+  const text = input.text.trim();
+  if (!text) throw new Error("conversation_summary_empty");
+  if (text.length > ISSUE_CONVERSATION_SUMMARY_MAX_CHARS) throw new Error("conversation_summary_too_long");
+  const [issue, existing, latestComment] = await Promise.all([
+    db
+      .select({ id: issues.id, conversationAgentId: issues.conversationAgentId })
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+      .then((rows) => rows[0] ?? null),
+    getIssueContinuationSummaryDocument(db, issueId),
+    db
+      .select({ id: issueComments.id })
+      .from(issueComments)
+      .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt)))
+      .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
+      .limit(1)
+      .then((rows) => rows[0] ?? null),
+  ]);
+  if (!issue) throw new Error("issue_not_found");
+  if (issue.conversationAgentId) throw new Error("conversation_summary_unsupported_for_conversations");
+  const summary: IssueConversationSummary = { text, throughCommentId: latestComment?.id ?? null };
+  const section = renderConversationSummarySection(summary).join("\n").trimEnd();
+  const previous = existing?.body ?? "";
+  const escaped = ISSUE_CONVERSATION_SUMMARY_HEADING.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const sectionRe = new RegExp(`^##\\s+${escaped}\\s*$[\\s\\S]*?(?=^##\\s+|(?![\\s\\S]))`, "im");
+  let body: string;
+  if (sectionRe.test(previous)) {
+    body = previous.replace(sectionRe, `${section}\n\n`);
+  } else if (/^##\s+Recent Concrete Actions\s*$/im.test(previous)) {
+    body = previous.replace(/^##\s+Recent Concrete Actions\s*$/im, `${section}\n\n## Recent Concrete Actions`);
+  } else {
+    body = `${previous.trim() || "# Continuation Summary"}\n\n${section}\n`;
+  }
+  body = truncateText(body, ISSUE_CONTINUATION_SUMMARY_MAX_BODY_CHARS);
+  const result = await documentService(db).upsertIssueDocument({
+    issueId,
+    key: ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
+    title: ISSUE_CONTINUATION_SUMMARY_TITLE,
+    format: "markdown",
+    body,
+    baseRevisionId: existing?.latestRevisionId ?? null,
+    changeSummary: "Update rolling conversation summary",
+    createdByAgentId: input.createdByAgentId ?? null,
+    createdByUserId: input.createdByUserId ?? null,
+    createdByRunId: input.createdByRunId ?? null,
+  });
+  return { document: result.document, throughCommentId: summary.throughCommentId, text };
 }

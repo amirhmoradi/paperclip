@@ -111,6 +111,7 @@ import { getBoardClaimWarningUrl, initializeBoardClaimChallenge } from "./board-
 import { maybePersistWorktreeRuntimePorts } from "./worktree-config.js";
 import { initTelemetry, getTelemetryClient } from "./telemetry.js";
 import { conflict } from "./errors.js";
+import { serverVersion } from "./version.js";
 import { ensureDecisionSigningSecret } from "./services/decision-signing.js";
 import { createDecisionRetentionNotifyOriginAgent, createDecisionWakeOriginAgent } from "./services/decision-wakeup.js";
 import {
@@ -184,6 +185,47 @@ async function endDatabaseClient(client: unknown, timeoutSeconds: number): Promi
     ?.$client;
   if (typeof sql?.end !== "function") return;
   await sql.end({ timeout: timeoutSeconds });
+}
+
+/**
+ * Resolve the hostVersion string reported to plugins through createApp()'s
+ * instanceInfo. Two-tier resolution:
+ *
+ *   1. PAPERCLIP_HOST_VERSION env var — wins if set. Lets the deployer
+ *      override with a custom string (e.g. a calver "2026.640.0" tracking
+ *      the date the local checkout was pulled) without touching
+ *      server/package.json (which `git pull` would clobber on the next
+ *      upstream sync).
+ *   2. serverVersion from ./version.js — package.json / git-describe /
+ *      build-stamp resolution already maintained upstream.
+ *
+ * Falls back to "0.0.0" only if serverVersion itself is empty (preserves
+ * upstream createApp behavior).
+ *
+ * Logged once at startup (`[udi-host-version]`) so pm2 logs show whether
+ * the env reached the process and what got picked.
+ */
+function __udi_resolveHostVersion(): string {
+  const envRaw = process.env.PAPERCLIP_HOST_VERSION;
+  const envOverride = envRaw?.trim();
+  let resolved: string;
+  let source: string;
+  if (envOverride) {
+    resolved = envOverride;
+    source = "PAPERCLIP_HOST_VERSION env";
+  } else if (serverVersion) {
+    resolved = serverVersion;
+    source = "serverVersion";
+  } else {
+    resolved = "0.0.0";
+    source = "fallback (empty serverVersion)";
+  }
+  // eslint-disable-next-line no-console
+  console.log(
+    `[udi-host-version] resolved="${resolved}" source="${source}" ` +
+      `process.env.PAPERCLIP_HOST_VERSION=${envRaw === undefined ? "<unset>" : JSON.stringify(envRaw)}`,
+  );
+  return resolved;
 }
 
 export async function startServer(): Promise<StartedServer> {
@@ -917,6 +959,14 @@ async function startServerWithDatabaseTeardown(
     betterAuthHandler,
     resolveSession,
     pluginWorkerManager,
+    // Wire a real hostVersion through so plugins' minimumHostVersion
+    // checks can actually validate. Without this, app.ts falls back to
+    // "0.0.0" and any plugin declaring minimumHostVersion >= 0.0.1
+    // fails to load with "Plugin <id> requires host version <X.Y> or
+    // newer, but this server is running 0.0.0". See
+    // __udi_resolveHostVersion() above for the env-override + serverVersion
+    // fallback chain.
+    hostVersion: __udi_resolveHostVersion(),
     decisionServiceOptions,
     managedPluginAutoInstall,
   });
