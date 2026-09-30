@@ -2,13 +2,15 @@ import { describe, expect, it } from "vitest";
 import {
   ACPX_SESSION_FAILURE_TITLE_MAX_CHARS,
   summarizeAcpxTerminalSessionFailure,
-  withAcpxTerminalSessionFailureTitle,
 } from "./execute.js";
 
-// Added by ubuntu-desktop-init patch 0007 (log the ACP failure title). Kept in
-// its own file so the patch does not depend on the upstream test layout.
-describe("ACP terminal session failure title", () => {
-  it("appends the provider title to the runtime's generic category message", () => {
+// Added by ubuntu-desktop-init patch 0007 (log the ACP failure title). Upstream
+// now carries the redacted title/details into the run result itself
+// (terminal-session-failure.ts); the summary remains for session rotation's
+// prompt-too-long detection. Kept in its own file so the patch does not depend
+// on the upstream test layout.
+describe("ACP terminal session failure summary", () => {
+  it("keeps the category, title, and details", () => {
     const summary = summarizeAcpxTerminalSessionFailure({
       category: "limit",
       title: "Claude is temporarily rate limited.",
@@ -19,21 +21,13 @@ describe("ACP terminal session failure title", () => {
       title: "Claude is temporarily rate limited.",
       details: "429 rate_limit_error: This request would exceed your organization's rate limit.",
     });
-    expect(withAcpxTerminalSessionFailureTitle("ACP agent reported a terminal limit failure.", summary))
-      .toBe("ACP agent reported a terminal limit failure: Claude is temporarily rate limited.");
   });
 
-  it("leaves the message alone without a title and never duplicates one", () => {
+  it("returns null without a category and nulls missing fields", () => {
     expect(summarizeAcpxTerminalSessionFailure(null)).toBeNull();
     expect(summarizeAcpxTerminalSessionFailure({ category: " " })).toBeNull();
     const untitled = summarizeAcpxTerminalSessionFailure({ category: "service" });
     expect(untitled).toEqual({ category: "service", title: null, details: null });
-    expect(withAcpxTerminalSessionFailureTitle("ACP agent reported a terminal service failure.", untitled))
-      .toBe("ACP agent reported a terminal service failure.");
-    const titled = summarizeAcpxTerminalSessionFailure({ category: "access", title: "Sign in to continue." });
-    expect(withAcpxTerminalSessionFailureTitle("Session failed: Sign in to continue.", titled))
-      .toBe("Session failed: Sign in to continue.");
-    expect(withAcpxTerminalSessionFailureTitle(null, titled)).toBe("Sign in to continue.");
   });
 
   it("strips control characters, folds whitespace, and bounds the length", () => {
