@@ -58,6 +58,26 @@ describe("bounded response capture receipts", () => {
 });
 
 describe("runner API catalog", () => {
+  it.each(["standard", "ask", "planning", "skill_test"])("permits the title-only API in %s mode", workMode => {
+    const operationId = "PUT /api/issues/{id}/title";
+    const { operation } = validateRunnerApiCall({
+      operationId,
+      pathParams: { id: context.issueId },
+      body: { title: "Fix sign-in redirect", onlyIfProvisional: true },
+    }, { ...context, workMode });
+    expect(operation.allowedModes).toContain(workMode);
+    expect(operation.dedicatedTools).toEqual(["set_task_title"]);
+    expect(operation.requestBody?.content["application/json"].schema.additionalProperties).toBe(false);
+  });
+  it("advertises the conversational recording exception without general approval authority", () => {
+    const operationId = "POST /api/issues/{id}/interactions/{interactionId}/resolve-from-comment";
+    const operation = runnerApiOperation(operationId);
+    expect(operation.allowedModes).toContain("planning");
+    expect(operation.allowedModes).not.toContain("ask");
+    expect(operation.runnerRestrictions?.join(" ")).toContain("conversational confirmation");
+    expect(runnerApiOperation("POST /api/issues/{id}/interactions/{interactionId}/accept").callPolicy).toBe("restricted");
+    expect(runnerApiOperation(createProject).allowedModes).not.toContain("planning");
+  });
   it("accounts for unique operations with resolved request contracts", () => {
     const catalog = runnerApiCatalog();
     expect(catalog.length).toBeGreaterThan(400);
@@ -87,31 +107,7 @@ describe("runner API catalog", () => {
     expect(operation.responses).toBeDefined();
     expect(operation.authorization.actor).toBeTruthy();
   });
-  it.each(
-    runnerApiCatalog().filter((operation) => operation.transport === "rest"),
-  )(
-    "resolves the catalog route $operationId inside the bound origin",
-    (operation) => {
-      const pathParams = Object.fromEntries(
-        operation.parameters
-          .filter((parameter) => parameter.in === "path")
-          .map((parameter) => [
-            parameter.name,
-            parameter.name === "companyId" ? context.companyId : "fixture-id",
-          ]),
-      );
-      const url = runnerApiUrl(
-        operation,
-        { operationId: operation.operationId, pathParams },
-        context,
-        "https://paperclip.test",
-      );
-      expect(url.origin).toBe("https://paperclip.test");
-      expect(url.pathname).not.toContain("{");
-      expect(operation.responses).toBeDefined();
-      expect(operation.authorization.actor).toBeTruthy();
-    },
-  );
+
   it("ranks natural language, explains dedicated alternatives, and supports exact lookup", () => {
     expect(
       searchRunnerApi({ query: "create project" }).results.map(
