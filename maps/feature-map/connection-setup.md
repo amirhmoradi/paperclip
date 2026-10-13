@@ -1,3 +1,7 @@
+---
+navigation: {"section":"Apps, channels, and extensions","sectionOrder":50,"order":10}
+---
+
 # Connection setup
 
 People connect an app or account, choose who may use it, and recover incomplete
@@ -132,6 +136,12 @@ Automated: [setup routing](../../ui/src/pages/apps/chat/ChatEndpointSetup.routin
 [identity confirmation](../../ui/src/pages/apps/chat/ChatIdentityConfirm.test.tsx)
 cover shared UI logic with fixtures. Provider-specific live setup is not implied.
 
+[Channel integration](../../server/src/__tests__/chat-channels.integration.test.ts)
+also covers bounded Telegram subscription recovery at startup and after committed
+configuration changes, saved retry deadlines, rollback, and parking pending
+repair while an endpoint or connection is inactive. The provider responses are
+fixtures. Settled maintenance leaves no discovery timer or database scans.
+
 Manual: complete setup for one named provider, reload endpoint settings, link
 the intended sender, and send a disposable message. Verify one task and a useful
 reply in the originating conversation. Inspect an unlinked sender's denial and
@@ -154,3 +164,7 @@ Slack setup does not qualify Discord, Telegram, GitHub, email, or iMessage.
 - Full provider matrix, AI-account selection, gateway/profile administration,
   and account revocation lifecycles remain outside this seed recipe.
 - For governed actions after setup, use [questions and approvals](./questions-and-approvals.md).
+
+### Documentation scope: App catalog and connection setup
+
+Provider-specific authentication/revocation, credential-only accounts, and aggregator administrative variants still need their own detailed matrices.
