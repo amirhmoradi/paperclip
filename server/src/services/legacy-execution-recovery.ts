@@ -68,6 +68,22 @@ export async function legacyExecutionNeedsReconciliationWithEvidence(db: Db, run
     (legacyExecutionNeedsReconciliation(run) && !(await isPreDispatchReviewWaitVerified(db, run)));
 }
 
+/**
+ * The automatic disposition (settleUnrecoverableExecutions) already recorded
+ * its decision for this exact run, or an operator superseded that decision.
+ * Either way the incident is closed: the stranded-work sweep must not open a
+ * fresh recovery action for the same terminal run on every pass.
+ */
+export function legacyRunDispositionRecorded(runId: string) {
+  return and(
+    sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`,
+    or(
+      sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'runId' = ${runId}`,
+      sql`${issueRecoveryActions.evidence}->'supersededAutomaticRecovery'->>'runId' = ${runId}`,
+    ),
+  );
+}
+
 /** Persist the failed legacy run, owned lock release and operator decision together. */
 export async function terminalizeLegacyExecution(input: {
   db: Db;
@@ -216,6 +232,7 @@ export async function terminalizeLegacyExecution(input: {
                 sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}`),
               sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
             ),
+            legacyRunDispositionRecorded(run.id),
           ),
         )).limit(1);
       if (reconciled) return updated;
