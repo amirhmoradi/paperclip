@@ -3766,35 +3766,9 @@ export function RoleDropdown({
   value: string;
   onChange: (role: string) => void;
 }) {
-  const [open, setOpen] = useState(false);
-
-  return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <button className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-sm hover:bg-accent/50 transition-colors w-full justify-between">
-          <span className="truncate">{roleLabels[value] ?? value}</span>
-          <ChevronDown className="h-3 w-3 text-muted-foreground" />
-        </button>
-      </PopoverTrigger>
-      <PopoverContent className="w-(--radix-popover-trigger-width) p-1" align="start">
-        {AGENT_ROLES.map((r) => (
-          <button
-            key={r}
-            className={cn(
-              "flex items-center w-full px-2 py-1.5 text-sm rounded hover:bg-accent/50",
-              r === value && "bg-accent",
-            )}
-            onClick={() => {
-              onChange(r);
-              setOpen(false);
-            }}
-          >
-            {roleLabels[r] ?? r}
-          </button>
-        ))}
-      </PopoverContent>
-    </Popover>
-  );
+  return <SelectPopover aria-label="Role" value={value} onValueChange={onChange}
+    displayValue={<span className="truncate">{roleLabels[value] ?? value}</span>}
+    options={AGENT_ROLES.map((r) => ({ value: r, label: roleLabels[r] ?? r }))} />;
 }
 
 function ExperimentalBadge() {
