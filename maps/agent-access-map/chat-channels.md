@@ -35,6 +35,10 @@ own policy and access review.
 Gaps: Provider installation and account enrollment are not available to an ordinary
 agent actor.
 
+Speko UI reconciliation (2026-10-13): experimental voice setup uses the same
+board-managed endpoint boundary. Source review follows the merged voice runtime
+and the UI integration; live provider qualification is still separate.
+
 ## `identity`
 
 Review: `baseline`.
@@ -83,6 +87,26 @@ remaining operations before qualifying the whole capability.
 Gaps: Normal agent replies work through server delivery. Explicit endpoint publication
 APIs are board management paths.
 
+GitHub publication recovery (2026-10-14): assigned-agent `submit_review`, `comment`,
+and `update_comment` calls reuse their run-, task-, endpoint-, and argument-bound
+publication on an exact retry. Fresh gateway policy and provider authority remain
+required. The durable worker resumes transient failures after restart and stops
+at its retry cap, revoked authority, or a superseded head. A pending receipt is
+not task completion. Source:
+[publication service](../../server/src/services/chat-github-reviews.ts) and
+[gateway](../../server/src/services/tool-gateway.ts). Verification uses
+PostgreSQL-backed provider fixtures; this entry does not claim live provider
+qualification for the new retry path.
+
+Speko browser sessions use `POST /api/companies/{companyId}/voice-sessions`,
+with GET inspection/notification and POST `/{sessionId}/end` operations below
+that collection. These routes require board identity; ordinary agent credentials
+cannot start a private voice session. Start and notification also require the
+experimental chat-connectors gate. Signed provider callbacks use the separate
+voice-webhook routes and their session capability. Evidence: `source-only` —
+[voice routes](../../server/src/routes/voice-sessions.ts). No live browser answer
+retrieval or telephone playback is established by the UI fixtures.
+
 Slack's **Require at-mention** policy applies to channel messages and channel
 thread replies, including queued work. DMs are exempt from mention checks;
 endpoint availability, **Allow direct messages**, and sender authorization still
@@ -90,6 +114,38 @@ apply. Top-level DM replies retain their linear conversation destination. Source
 [admission](../../server/src/services/chat-channels.ts) and
 [queued run policy](../../server/src/services/durable-chat-wakeup.ts). Live Slack
 verification of this exemption remains separate from provider-fixture coverage.
+
+Slack eyes acknowledge the authorized task/comment commit before attachment
+preparation or scheduler acceptance. This server-owned receipt grants no agent
+authority. Generation/credential fencing, durable retries and exact-source final
+cleanup still apply. PostgreSQL fixtures block attachments, subscription and
+wakeup independently to verify that none gates the reaction; live Slack latency
+remains a separate check. See [receipt worker](../../server/src/services/chat-channels/receipt-reactions.ts).
+
+Controller-owned receipt reactions accept the SDK's empty thread timestamp for
+linear DMs. Channel IDs and source message timestamps remain validated. This
+does not add an agent tool or change sender, task, or credential authorization.
+The pinned SDK transport regression is covered in
+[receipt tests](../../server/src/services/chat-slack-receipts.test.ts); live
+acknowledgement speed needs a separate provider test.
+
+Slack assignment and tool discovery bound concurrent endpoint preparation to
+two. Every endpoint keeps the live task, company, agent and linked-user checks;
+403 denials omit only that endpoint. Preparation waits for both active checks
+before it returns an ordered result or propagates an error. Tool authority reads
+the current bot token without resolving unrelated webhook credentials. See the
+[real-database preparation controls](../../server/src/__tests__/slack-tool-preparation.test.ts)
+and [batch failure controls](../../server/src/services/connectors/slack-endpoint-preparation.test.ts).
+These local controls do not establish live Slack latency or provider access.
+
+Catalog authorization projection (2026-10-17): tool discovery uses the same live
+service-owned task, company, agent, requester, endpoint and credential checks as
+full authority resolution. It omits the revision digest and search-action token,
+which catalog descriptors do not consume. Connector assignments and governed
+operations retain full revision resolution; invocation policy is still checked
+by the gateway. Registry replacement and missing-service controls are in
+[authority registration tests](../../server/src/services/connectors/slack-authority.test.ts).
+This is a source and local-database contract; hosted latency needs live evidence.
 
 New conversations resolve typed project/workspace defaults from their endpoint
 and destination under the task-creation transaction. Defaults do not authorize
@@ -152,6 +208,12 @@ to reply.
 Endpoint/destination execution defaults use the same board-only management
 boundary. Agents select an authorized workspace for their current task through
 the [workspace APIs](workspaces.md), rather than editing channel configuration.
+
+Speko callback preferences, incoming phone configuration/approval, and call
+history use the company-scoped `voice-callbacks`, `voice-phone`, and
+`voice-history` routes. Their UI controls do not grant agents board authority.
+See [voice routes](../../server/src/routes/voice-sessions.ts); service-level
+caller/session permissions and real provider delivery need separate verification.
 
 GitHub review summary headings use the bot display name. Checks remain
 independently scoped by GitHub App and endpoint/PR/commit identity.

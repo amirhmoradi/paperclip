@@ -38,6 +38,13 @@ Open the affected task from Tasks, Inbox/Blocked, search, or a direct task link.
 Inspect the recovery notice/card in its history, expand details if needed, and
 use the currently offered action. Follow any linked repair task and return owner.
 
+An authorized board user can expand Recovery details on a stopped-run notice to
+read the decision that still blocks replay, including a settled recovery record.
+The notice matches the current action and run; it does not show another run's
+historical decision or authorize a retry. Source-reviewed behavior; the
+[notice regressions](../../ui/src/components/ExecutionBlockerNotice.test.tsx)
+cover empty active recovery, a mismatched source, and failed history reads.
+
 ### `run-detail`
 
 Open the agent's run (`/agents/:agentId/runs/:runId`) from activity or the task's
@@ -94,6 +101,23 @@ the supported recovery until the source task produces a useful result or a
 specific escalation. Reload and verify that resolved notices retire and attempt
 history remains. A fixture pass does not qualify every live harness/provider.
 
+The [native restart integration suite](../../server/src/services/native-runtime/native-runner-restart-recovery.integration.test.ts)
+also covers a prepared remote workspace interrupted before the executor's first
+claim. Real database tests assert one same-run bootstrap claim under concurrent
+controllers and reject prior claims, launch/provider evidence, and malformed
+workspace references. These cases prove classification, not a live remote
+provider restart. For that journey, interrupt a disposable deployment after
+workspace preparation and before its first executor claim, then confirm one
+provider turn starts on the original run through the normal admission gates.
+
+The same database suite pauses an original preparation while recovery claims
+the remote run. It then verifies that the old preparation yields without opening
+a provider or changing the recovery owner, for both live and expired leases.
+[Heartbeat boundary tests](../../server/src/services/heartbeat/runtime-execution.test.ts)
+verify that the detachment signal transfers recovery ownership before cleanup.
+The suite also rejects an older unmarked preparation and verifies that calling
+preparation again cannot add the fencing marker from supplied profile data.
+
 For a native workspace owner hold, repeat issue reads and recovery checks after
 the task becomes done or cancelled. Verify one unchanged action ID, attempt
 count, and timestamps; task completion must not authorize copyback. Clear only
@@ -101,6 +125,17 @@ the exact receipt after operator stop verification, then confirm stale action
 cleanup. The [route regressions](../../server/src/__tests__/issue-recovery-actions.test.ts)
 and [heartbeat regression](../../server/src/__tests__/heartbeat-process-recovery.test.ts)
 cover this sequence without a live operator recovery claim.
+
+An intentionally Done onboarding parent can still need its validated
+child-completion report. Recovery must not mark that callback successful before
+execution solely because the parent is Done. The existing
+[stale-lock sweep suite](../../server/src/__tests__/recovery-stale-issue-lock-sweep.test.ts)
+covers delayed native/Legacy startup, invalid parent/child/company/assignee
+bindings and a dead owner. Process-death and ownership backstops remain active.
+Repeat the real onboarding journey and correlate callback turn events with its
+reply and downloadable child file; status alone does not prove delivery. The
+literal `ea6c8eb5e16d61111968f633a66748b397b64a3e` live failure is retained,
+and the revised behavior still needs live qualification.
 
 ### `run-detail`
 
@@ -125,17 +160,27 @@ The recovery-card suite covers workspace divergence, reissue, reconcile, and
 confirmation. [Workspace export](../../ui/src/components/WorkspaceExportRecovery.test.tsx)
 covers quiet restoration, legacy/operator assistance and resolved states.
 
-For a retained legacy file hold, open the source task after its recovery action
-has resolved but its files still need recovery. An authorized board operator can
-record the verified recovered files and backup link without changing the current
-task status or starting another run. The server must independently validate the
-original stopped-execution receipt. Agent Chat must show the file hold rather than
-suggesting another message. The [file recovery form](../../ui/src/components/WorkspaceFileRecovery.test.tsx),
-[notice](../../ui/src/components/ExecutionBlockerNotice.test.tsx), and
+For a retained legacy or native file hold, open the source task after its recovery
+action has resolved but its files still need recovery. The task shows a compact
+operator-attention notice with inspection and collapsed diagnostics, without a
+file-certification form. A source-bound live recovery uses the ordinary working
+state; a missed or exhausted retry and an unknown action outcome remain visible.
+An authorized board operator can use the resolution API to record verified files
+and a backup link without changing task status or starting another run. The
+server independently validates the original stopped-execution receipt. Agent
+Chat retains the hold rather than suggesting another message. The
+[notice](../../ui/src/components/ExecutionBlockerNotice.test.tsx) and
 [repair route](../../server/src/__tests__/workspace-restore-repair-route.test.ts)
-cover evidence/confirmation, read-only access, stale or missing stop proof,
+cover quiet live recovery, read-only access, stale or missing stop proof,
 source-only repair, and preserved task status. These tests use fixtures; separately
 verify original files and their attached artifact before recording a real repair.
+
+Repeat source-only repair with a `succeeded` legacy run that still has a retained
+file obligation. Its result must remain successful, its current task owner and
+status must stay unchanged, and later saved input must become eligible for normal
+admission. A running or queued source and a normal retry of a successful turn
+remain denied. The [reconciliation regressions](../../server/src/services/workspace-restore-reconciliation.test.ts)
+cover these cases and stop-receipt validation without claiming live provider proof.
 
 For an abandoned native copyback owner, the harness verifies the exact stopped
 deployment and the reconciler restores saved work automatically. Task users see
@@ -177,6 +222,12 @@ Automated: [legacy continuation](../../server/src/services/recovery/legacy-conti
 [native restart recovery](../../server/src/services/native-runtime/native-restart-recovery.test.ts)
 cover their respective recovery paths. [Legacy failure continuation](../../tests/e2e/legacy-failure-continuation.spec.ts)
 adds a browser journey; it is not native runtime proof.
+
+[Queued Stop database regressions](../../server/src/modules/wake-queue/adapters/queued-operator-stop-postgres.test.ts)
+verify that an operator cancellation before runtime selection releases its own
+locks, preserves deferred input without launching it, and leaves another active
+cycle of the same routine unchanged. Provider cancellations and already selected
+or dispatched runs retain their existing release behavior.
 
 Manual: stop a disposable run, submit a distinguishable follow-up, and observe
 any cleanup wait. After confirmed stop, verify the follow-up reaches one eligible
