@@ -484,9 +484,18 @@ export async function settleUnrecoverableExecutions(
         resolutionNote: "Conversation continuation does not replay prior tool calls.",
         wakePolicy: null,
         monitorPolicy: null,
+        // Always leave a recorded disposition behind. A hold opened by the
+        // stranded-work sweep carries no automaticRecovery block; folding it
+        // without one left no marker for legacyRunDispositionRecorded, so the
+        // next sweep pass reopened the same hold and this settler cancelled it
+        // again, every 30 seconds, for every stale terminal run.
         evidence: sql`case when ${issueRecoveryActions.evidence} ? 'automaticRecovery'
           then jsonb_set(${issueRecoveryActions.evidence}, '{automaticRecovery,replay}', '"conversation_continuation"'::jsonb)
-          else ${issueRecoveryActions.evidence} end`,
+          else ${issueRecoveryActions.evidence} || jsonb_build_object('automaticRecovery', jsonb_build_object(
+            'policy', 'preserve_without_replay_v1',
+            'runId', ${issueRecoveryActions.evidence}->>'runId',
+            'replay', 'conversation_continuation',
+            'recordedAt', ${now.toISOString()}::text)) end`,
       }).where(and(obsoleteConversationHold, eq(issueRecoveryActions.id, candidate.id))).returning();
       if (!action) continue;
       await persistActivity(tx as unknown as Db, {

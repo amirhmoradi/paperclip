@@ -69,6 +69,36 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await f.actions()).toHaveLength(1);
   });
 
+  it("records a disposition when the conversation-hold settler folds a hold without automaticRecovery", async () => {
+    const f = await seed();
+    // A conversation run: the settler folds its hold as an obsolete conversation
+    // hold (cancelled) instead of the no-replay path (blocked). The sweep-opened
+    // hold carries no automaticRecovery block of its own.
+    await db.update(heartbeatRuns).set({ resultJson: { conversationContinuation: "continue_conversation_v1" } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    await f.revisit();
+    expect(await f.actions()).toMatchObject([{ status: "active", fingerprint: `legacy-execution:${f.runId}` }]);
+    expect((await f.actions())[0]!.evidence.automaticRecovery).toBeUndefined();
+
+    await settleUnrecoverableExecutions(db);
+    const [folded] = await f.actions();
+    expect(folded).toMatchObject({ status: "resolved", outcome: "cancelled" });
+    expect(folded!.evidence.automaticRecovery).toMatchObject({
+      policy: "preserve_without_replay_v1", runId: f.runId, replay: "conversation_continuation",
+    });
+
+    // Every later sweep pass finds the recorded disposition and opens nothing.
+    for (let pass = 0; pass < 3; pass += 1) {
+      await f.revisit();
+      await settleUnrecoverableExecutions(db);
+    }
+    expect(await f.actions()).toHaveLength(1);
+    expect((await f.actions())[0]).toMatchObject({ id: folded!.id, status: "resolved" });
+    const settledEvents = (await db.select().from(activityLog).where(eq(activityLog.entityId, f.issueId)))
+      .filter((row) => row.action === "issue.execution_recovery_settled");
+    expect(settledEvents).toHaveLength(1);
+  });
+
   it("still opens a recovery action for a different interrupted run on the same task", async () => {
     const f = await seed();
     await f.revisit();
