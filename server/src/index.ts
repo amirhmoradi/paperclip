@@ -2397,28 +2397,21 @@ async function startServerWithDatabaseTeardown(
   };
   } catch (error) {
     if (startupListenerBound) {
-      await new Promise<void>((resolveClose) => {
-        try {
-          server.close((closeError?: Error) => {
-            if (
-              closeError &&
-              (closeError as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING"
-            ) {
-              logger.error(
-                { err: closeError },
-                "failed to close HTTP listener after startup failure",
-              );
-            }
-            resolveClose();
-          });
-        } catch (closeError) {
-          logger.error(
-            { err: closeError },
-            "failed to close HTTP listener after startup failure",
-          );
-          resolveClose();
-        }
-      });
+      // The listener was bound before startup recovery ran, so a browser or
+      // tunnel may already hold a keep-alive or event-stream connection. A
+      // bare `server.close()` only calls back once every connection has
+      // ended, which never happens for a long-lived client: the process then
+      // sits with its listener closed and its database pool gone while the
+      // supervisor still reports it online. Use the bounded drain so the
+      // failure always reaches the exit path.
+      try {
+        await closeHttpListenerForShutdown({ server, signal: "SIGTERM", log: logger });
+      } catch (closeError) {
+        logger.error(
+          { err: closeError },
+          "failed to close HTTP listener after startup failure",
+        );
+      }
     }
     throw error;
   }

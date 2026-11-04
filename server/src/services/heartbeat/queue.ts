@@ -76,6 +76,7 @@ import {
   gt,
   gte,
   inArray,
+  isNotNull,
   isNull,
   lt,
   lte,
@@ -109,6 +110,7 @@ import {
   HttpError,
   notFound,
 } from "../../errors.js";
+import { isUniqueViolation } from "../../db-errors.js";
 import { logger } from "../../middleware/logger.js";
 import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
@@ -1208,11 +1210,26 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         statusVersion: issues.statusVersion,
         executionRunId: issues.executionRunId,
         checkoutRunId: issues.checkoutRunId,
+        originKind: issues.originKind,
+        originId: issues.originId,
+        originFingerprint: issues.originFingerprint,
       }).from(issues).where(and(
         eq(issues.id, issueId), eq(issues.companyId, run.companyId),
       )).for("update") : [];
       const ownsIssue = owner?.assigneeAgentId === run.agentId &&
         context.wakeReason !== "source_scoped_recovery_action";
+      // issues_open_routine_execution_uq lets one open issue per routine
+      // execution fingerprint hold an execution run. Duplicate open issues for
+      // the same execution (older dispatches that were never closed) are legal
+      // rows, but binding a second of them would violate the index and abort
+      // the claim. Keep the run queued until the sibling's execution settles.
+      if (
+        issueId && ownsIssue && owner?.originKind === "routine_execution" &&
+        owner.originId && owner.executionRunId !== run.id &&
+        await routineExecutionSiblingHoldsRun(tx, issueId, owner.originId, owner.originFingerprint)
+      ) {
+        return { ownsIssue, blocked: true };
+      }
       const [handoff] = issueId ? await tx.select().from(caseHandoffs).where(and(eq(caseHandoffs.companyId, run.companyId), eq(caseHandoffs.issueId, issueId),
         inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch"]))).limit(1) : [];
       if (handoff && (handoff.wakeupRequestId !== run.wakeupRequestId || handoff.state === "awaiting_release"))
@@ -1257,14 +1274,41 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       return { ownsIssue, blocked: false };
     }
+    async function routineExecutionSiblingHoldsRun(tx: Db, ownIssueId: string, originId: string, originFingerprint: string) {
+      const [sibling] = await tx.select({ id: issues.id }).from(issues).where(and(
+        eq(issues.companyId, run.companyId),
+        eq(issues.originKind, "routine_execution"),
+        eq(issues.originId, originId),
+        eq(issues.originFingerprint, originFingerprint),
+        ne(issues.id, ownIssueId),
+        isNull(issues.hiddenAt),
+        isNotNull(issues.executionRunId),
+        // Mirrors the index predicate: only open issues take part.
+        inArray(issues.status, ["backlog", "todo", "in_progress", "in_review", "blocked"]),
+      )).limit(1);
+      return Boolean(sibling);
+    }
     async function bindClaimedIssueExecution(tx: Db, ownsIssue: boolean, claimedRun: typeof heartbeatRuns.$inferSelect | null | undefined) {
       if (!claimedRun || !issueId || !ownsIssue) return;
-      await tx.update(issues).set({
-        executionRunId: claimedRun.id,
-        executionAgentNameKey: normalizeAgentNameKey(agent.name),
-        executionLockedAt: claimedAt,
-        updatedAt: claimedAt,
-      }).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
+      try {
+        await tx.update(issues).set({
+          executionRunId: claimedRun.id,
+          executionAgentNameKey: normalizeAgentNameKey(agent.name),
+          executionLockedAt: claimedAt,
+          updatedAt: claimedAt,
+        }).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
+      } catch (error) {
+        // A sibling claimed the execution between the pre-check and this
+        // write. Surface it as a deferrable rejection: the claim loop keeps the
+        // run queued for the next pass instead of failing startup recovery.
+        if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {
+          throw conflict("Another execution for this routine is already in progress", {
+            issueId,
+            runId: claimedRun.id,
+          });
+        }
+        throw error;
+      }
     }
     const nativeReviewContext = readNativeReviewAssignmentContext(context);
     const queuedCommentIds = queuedCommentIdsFromRunContext(context);
