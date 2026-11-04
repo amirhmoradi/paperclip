@@ -1,9 +1,10 @@
-import { inspectAgentFile, fileHash, agentFilePath, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
+import { adoptAgentFiles, inspectAgentFile, fileHash, agentFilePath, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
+import { invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles } from "./agent-file-durability.js";
 import fs from "node:fs/promises";
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { and, eq } from "drizzle-orm";
-import { agentInstructionHeads, agents, type Db } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { agentFileRoots, agentInstructionHeads, agents, fileStorageDb, type Db } from "@paperclipai/db";
 import { instructionPath, assertInstructionPathSafe, instructionBytes, readInstructionBytes } from "./agent-instruction-files.js";
 import { notFound, unprocessable } from "../errors.js";
 import { resolveHomeAwarePath, resolvePaperclipInstanceRoot } from "../home-paths.js";
@@ -147,6 +148,17 @@ function normalizeRelativeFilePath(candidatePath: string): string {
   return instructionPath(candidatePath);
 }
 
+async function assertExistingExternalEntry(rootPath: string, entryFile: string) {
+  const root = await statIfExists(rootPath);
+  if (!root?.isDirectory()) {
+    throw unprocessable(`No directory exists at ${rootPath}`);
+  }
+  const entry = await statIfExists(path.join(rootPath, entryFile));
+  if (!entry?.isFile()) {
+    throw unprocessable(`${entryFile} was not found in ${rootPath}`);
+  }
+}
+
 function resolvePathWithinRoot(rootPath: string, relativePath: string): string {
   const normalizedRelativePath = normalizeRelativeFilePath(relativePath);
   const absoluteRoot = path.resolve(rootPath);
@@ -275,7 +287,13 @@ export function deriveBundleState(agent: AgentLike): BundleState {
   const legacyInstructionsPath = asString(config[FILE_KEY]);
 
   let mode: BundleMode | null = isBundleMode(storedModeRaw) ? storedModeRaw : null;
-  let rootPath = storedRootRaw ? resolveHomeAwarePath(storedRootRaw) : null;
+  // A managed root belongs to this process's disposable projection. Saved
+  // absolute paths describe the old host, never a different storage authority.
+  const managedSuffix = path.join("companies", agent.companyId, "agents", agent.id, "instructions");
+  const portableManagedRoot = mode === "managed" && storedRootRaw
+    && path.isAbsolute(storedRootRaw) && path.normalize(storedRootRaw).endsWith(`${path.sep}${managedSuffix}`);
+  let rootPath = portableManagedRoot ? resolveManagedInstructionsRoot(agent)
+    : storedRootRaw ? resolveHomeAwarePath(storedRootRaw) : null;
   let entryFile = ENTRY_FILE_DEFAULT;
 
   const storedEntryRaw = asString(config[ENTRY_KEY]);
@@ -320,6 +338,13 @@ export function deriveBundleState(agent: AgentLike): BundleState {
   };
 }
 
+/** Configuration mutations cannot introduce authority on disposable disk. */
+export function assertEphemeralAgentInstructions(agent: AgentLike) {
+  if (process.env.PAPERCLIP_EPHEMERAL_SERVER === "true" && agentInstructionsBundleMode(agent) === "external") {
+    throw unprocessable("Volume-free servers require managed agent instructions");
+  }
+}
+
 /** Classify the configured bundle without touching the filesystem. */
 export function agentInstructionsBundleMode(agent: AgentLike): BundleMode | null {
   const state = deriveBundleState(agent);
@@ -359,13 +384,14 @@ async function recoverManagedBundleState(agent: AgentLike, state: BundleState): 
 
   if (state.mode === "external") return state;
 
+  const configuredRoot = asString(state.config[ROOT_KEY]) ?? state.rootPath;
   // Realpath both sides so a stored symlinked `~/.paperclip/...` value
   // matches the canonical `<workspace>/.paperclip/...` form returned by
   // resolveManagedInstructionsRoot() when PAPERCLIP_HOME is set to a
   // path that goes through a symlink. Without this, the equality check
   // below fires its "stale configured root" warning on every recovery
   // sweep even though both strings refer to the same inode.
-  const resolvedConfiguredRoot = realpathIfExists(path.resolve(state.rootPath));
+  const resolvedConfiguredRoot = realpathIfExists(path.resolve(configuredRoot));
   const realManagedRoot = realpathIfExists(managedRootPath);
   const configuredRootMatchesManaged = resolvedConfiguredRoot === realManagedRoot;
   const hasEntryMismatch = recoveredEntryFile !== state.entryFile;
@@ -377,7 +403,7 @@ async function recoverManagedBundleState(agent: AgentLike, state: BundleState): 
   const warnings = [...state.warnings];
   if (!configuredRootMatchesManaged) {
     warnings.push(
-      `Recovered managed instructions from disk at ${managedRootPath}; ignoring stale configured root ${state.rootPath}.`,
+      `Recovered managed instructions from disk at ${managedRootPath}; ignoring stale configured root ${configuredRoot}.`,
     );
   }
   if (hasEntryMismatch) {
@@ -458,7 +484,8 @@ function buildPersistedBundleConfig(
   options?: { clearLegacyPromptTemplate?: boolean },
 ): Record<string, unknown> {
   const currentRootPath = current.rootPath ? path.resolve(current.rootPath) : null;
-  const derivedRootPath = derived.rootPath ? path.resolve(derived.rootPath) : null;
+  const storedRoot = asString(derived.config[ROOT_KEY]) ?? derived.rootPath;
+  const derivedRootPath = storedRoot ? path.resolve(storedRoot) : null;
   const configMatchesRecoveredState =
     derived.mode === current.mode
     && derivedRootPath !== null
@@ -521,6 +548,19 @@ export function syncInstructionsBundleConfigFromFilePath(
 }
 
 export function agentInstructionsService(db?: Db) {
+  if (db) db = fileStorageDb(db);
+  async function getManagedEntryFingerprint(agent: AgentLike): Promise<{ entryFile: string; contentHash: string | null } | null> {
+    if (!db || agentInstructionsBundleMode(agent) !== "managed") return null;
+    const state = deriveBundleState(agent);
+    const [head] = await db.select({ sha256: sql<string | null>`jsonb_path_query_first(
+      ${agentFileRoots.entries}, '$[*] ? (@.path == $entry && @.kind == "file")',
+      jsonb_build_object('entry', ${state.entryFile}::text)) ->> 'sha256'` }).from(agentFileRoots)
+      .where(and(eq(agentFileRoots.companyId, agent.companyId), eq(agentFileRoots.agentId, agent.id)));
+    if (!head) return null;
+    // This head is the file authority. A missing or retired local projection
+    // must not make identical instructions appear to change at admission.
+    return { entryFile: state.entryFile, contentHash: head.sha256 ? `sha256:${head.sha256}` : null };
+  }
   async function assertUnversionedEntry(agent: AgentLike, entryFile: string, connection: Db | Parameters<Parameters<Db["transaction"]>[0]>[0] | undefined = db) {
     if (!connection) throw unprocessable("Bundle initialization requires the database-backed instructions service");
     const [head] = await connection.select().from(agentInstructionHeads).where(and(eq(agentInstructionHeads.companyId, agent.companyId),
@@ -625,10 +665,14 @@ export function agentInstructionsService(db?: Db) {
       rootPath?: string | null;
       entryFile?: string;
       clearLegacyPromptTemplate?: boolean;
+      requireExistingEntry?: boolean;
     },
   ): Promise<{ bundle: AgentInstructionsBundle; adapterConfig: Record<string, unknown> }> {
     const state = await recoverManagedBundleState(agent, deriveBundleState(agent));
     const nextMode = input.mode ?? state.mode ?? "managed";
+    if (process.env.PAPERCLIP_EPHEMERAL_SERVER === "true" && nextMode === "external") {
+      throw unprocessable("Volume-free servers require managed agent instructions");
+    }
     const nextEntryFile = input.entryFile ? normalizeRelativeFilePath(input.entryFile) : state.entryFile;
     let nextRootPath: string;
 
@@ -647,6 +691,9 @@ export function agentInstructionsService(db?: Db) {
     }
 
     await assertInstructionPathSafe(nextRootPath, nextEntryFile);
+    if (nextMode === "external" && input.requireExistingEntry) {
+      await assertExistingExternalEntry(nextRootPath, nextEntryFile);
+    }
     await fs.mkdir(nextRootPath, { recursive: true });
 
     const existingFiles = await listFilesRecursive(nextRootPath);
@@ -749,7 +796,12 @@ export function agentInstructionsService(db?: Db) {
         // Historical entries also remain projections if the configured entry changes.
         await assertUnversionedEntry(current, normalizeRelativeFilePath(relativePath), tx);
       }
-      return operation(current);
+      const managed = agentInstructionsBundleMode(current) !== "external";
+      const root = managed ? await adoptAgentFiles(tx, current) : null;
+      if (root) await invalidateAgentFileProjection(root);
+      const result = await operation(current);
+      if (root) await persistDurableAgentFiles(tx, current, root);
+      return result;
     });
   }
   async function writeFile(...args: Parameters<typeof writeFileUnversioned>) {
@@ -842,7 +894,7 @@ export function agentInstructionsService(db?: Db) {
     if (!db) throw unprocessable("Bundle initialization requires the database-backed instructions service");
     return db.transaction(async (tx) => {
       const agent = args[0];
-      const [owner] = await tx.select({ id: agents.id }).from(agents).where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId))).for("update");
+      const [owner] = await tx.select().from(agents).where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId))).for("update");
       if (!owner) throw notFound("Agent not found");
       await assertUnversionedEntry(agent, args[2]?.entryFile ? normalizeRelativeFilePath(args[2].entryFile) : ENTRY_FILE_DEFAULT, tx);
       if (args[2]?.replaceExisting) {
@@ -850,19 +902,43 @@ export function agentInstructionsService(db?: Db) {
           .where(and(eq(agentInstructionHeads.companyId, agent.companyId), eq(agentInstructionHeads.agentId, agent.id))).limit(1);
         if (existingHead) throw unprocessable("Replacing this bundle would remove a versioned entry. Use canonical content commits.", { code: "INSTRUCTION_REVISION_REQUIRED" });
       }
-      return materializeManagedBundleUnversioned(...args);
+      const root = resolveManagedInstructionsRoot(owner);
+      if (agentInstructionsBundleMode(owner) === "external") await restoreDurableAgentFiles(tx, owner, root);
+      else await adoptAgentFiles(tx, owner);
+      await invalidateAgentFileProjection(root);
+      const result = await materializeManagedBundleUnversioned(...args);
+      await persistDurableAgentFiles(tx, owner, root);
+      return result;
+    });
+  }
+
+  // Public managed reads and configuration changes share the same row lock as
+  // editor/runtime writes. Internal helpers operate on the already-loaded tree.
+  async function withProjection<T>(agent: AgentLike, write: boolean, operation: (current: AgentLike) => Promise<T>, managedDestination = false) {
+    if (!db) return operation(agent);
+    return db.transaction(async tx => {
+      const [current] = await tx.select().from(agents).where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId))).for("update");
+      if (!current) throw notFound("Agent not found");
+      const managed = agentInstructionsBundleMode(current) !== "external";
+      const root = managed ? await adoptAgentFiles(tx, current) : managedDestination ? resolveManagedInstructionsRoot(current) : null;
+      if (!managed && root) await restoreDurableAgentFiles(tx, current, root);
+      if (write && root) await invalidateAgentFileProjection(root);
+      const result = await operation(current);
+      if (write && root) await persistDurableAgentFiles(tx, current, root);
+      return result;
     });
   }
 
   return {
-    getBundleLocation,
-    getBundle,
-    readFile,
-    updateBundle,
+    getManagedEntryFingerprint,
+    getBundleLocation: (agent: AgentLike) => withProjection(agent, false, getBundleLocation),
+    getBundle: (agent: AgentLike) => withProjection(agent, false, getBundle),
+    readFile: (agent: AgentLike, relativePath: string) => withProjection(agent, false, current => readFile(current, relativePath)),
+    updateBundle: (agent: AgentLike, input: Parameters<typeof updateBundle>[1]) => withProjection(agent, true, current => updateBundle(current, input), input.mode === "managed"),
     writeFile,
     deleteFile,
-    exportFiles,
-    ensureManagedBundle: ensureWritableBundle,
+    exportFiles: (agent: AgentLike, options?: Parameters<typeof exportFiles>[1]) => withProjection(agent, false, current => exportFiles(current, options)),
+    ensureManagedBundle: (agent: AgentLike, options?: Parameters<typeof ensureWritableBundle>[1]) => withProjection(agent, true, current => ensureWritableBundle(current, options)),
     materializeManagedBundle,
   };
 }

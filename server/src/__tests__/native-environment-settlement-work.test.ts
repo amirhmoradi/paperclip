@@ -11,12 +11,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { agents, companies, completionContracts, createDb, environmentLeases, environments, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { createDatabaseResponseCapture, installDatabaseResponseCapture } from "@paperclipai/db/response-capture";
+import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { environmentRuntimeService, type EnvironmentDriver } from "../services/environment-runtime.js";
+import { environmentRuntimeService, type EnvironmentRuntimeDriver } from "../services/environment-runtime.js";
 import { environmentService } from "../services/environments.js";
-import { nativeEnvironmentSettlementWork } from "../services/native-runtime/native-environment-settlement-work.js";
+import { nativeEnvironmentSettlementDisposition, nativeEnvironmentSettlementWork } from "../services/native-runtime/native-environment-settlement-work.js";
 import { notifyNativeEnvironmentSettlement } from "../services/native-environment-settlement-notifications.js";
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
@@ -31,12 +31,29 @@ vi.mock("../services/run-failure-report.js", async importOriginal => ({
   ...await importOriginal<typeof import("../services/run-failure-report.js")>(), reportRunFailure: vi.fn(async () => undefined),
 }));
 
+describe("saved native resource policy", () => {
+  it.each([
+    ["keep_running", true, false, "keep_running"],
+    ["stop_and_retain", true, false, "stop_and_retain"],
+    ["destroy", true, false, "destroy"],
+    ["keep_running", false, false, "stop_and_retain"],
+    ["destroy", false, false, "stop_and_retain"],
+    ["keep_running", true, true, "stop_and_retain"],
+    ["destroy", true, true, "destroy"],
+    ["invalid", true, false, "stop_and_retain"],
+    [null, true, false, "stop_and_retain"],
+  ] as const)("settles %s with committed=%s and pending export=%s as %s", (saved, succeeded, pending, expected) => {
+    expect(nativeEnvironmentSettlementDisposition({ runnerProfileJson: { nativeResourceDisposition: saved },
+      resultJson: pending ? { workspaceExportRetry: { pending: true } } : null }, succeeded)).toBe(expected);
+  });
+});
+
 describe("native environment release scheduling", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   let db: Db, root: string;
   let coordinator: ReturnType<typeof createDeliveryWorkCoordinator> | undefined;
   let worker: ReturnType<ReturnType<typeof nativeEnvironmentSettlementWork>["register"]> | undefined;
-  let release: ReturnType<typeof vi.fn<EnvironmentDriver["releaseRunLease"]>>;
+  let release: ReturnType<typeof vi.fn<EnvironmentRuntimeDriver["releaseRunLease"]>>;
   let failing = false, admitted = true;
   let stopOnly: ReturnType<typeof vi.fn>;
   const companyId = randomUUID(), agentId = randomUUID();
@@ -74,7 +91,7 @@ describe("native environment release scheduling", () => {
     else process.env.WORKSPACE_OPERATION_LOG_BASE_PATH = priorLogs;
   });
   async function start(runtimeEnv?: NodeJS.ProcessEnv) {
-    const runtime = environmentRuntimeService(db, { drivers: ["local", "sandbox"].map(driver => ({ driver, releaseRunLease: release, retryPendingSandboxTeardown: stopOnly }) as EnvironmentDriver) });
+    const runtime = environmentRuntimeService(db, { drivers: ["local", "sandbox"].map(driver => ({ driver, releaseRunLease: release, retryPendingSandboxTeardown: stopOnly }) as unknown as EnvironmentRuntimeDriver) });
     coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => admitted, canReconcile: () => admitted,
       onError: error => errors.push(error) });
     worker = heartbeatService(db, { environmentRuntime: runtime, runtimeEnv }).registerNativeEnvironmentSettlementWork(coordinator, () => admitted);
@@ -163,7 +180,7 @@ describe("native environment release scheduling", () => {
     }
     const events: Record<string, unknown>[] = [];
     const now = Date.now();
-    const capture = createDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
+    const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
     installDatabaseResponseCapture(db, { nativeRunFinalizations, heartbeatRuns, environmentLeases }, capture);
     const settle = vi.fn(async () => {});
     const work = nativeEnvironmentSettlementWork(db, settle);
@@ -208,7 +225,7 @@ describe("native environment release scheduling", () => {
     await quiet();
   });
   it("drains a backlog without globally rediscovering it after each lease release", async () => {
-    const bindings = [];
+    const bindings: Awaited<ReturnType<typeof committed>>[] = [];
     for (let index = 0; index < 6; index += 1) {
       const binding = await committed(); await lease(binding); bindings.push(binding);
     }
@@ -356,9 +373,9 @@ describe("native environment release scheduling", () => {
       } finally { await settings.updateExperimental({ enableWorktreeRunExecution: false }); }
     }
   });
-  it("preserves keep-running retention instead of turning a completed native run into destruction", async () => {
+  it.each(["workspace", "runtime"])("preserves %s keep-running retention without stopping the completed Runner", async source => {
     const binding = await committed();
-    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeWorkspaceSync: {
+    await db.update(heartbeatRuns).set({ runnerProfileJson: source === "runtime" ? { nativeResourceDisposition: "keep_running" } : { nativeWorkspaceSync: {
       schema: "paperclip.native-workspace-sync/v3", state: "finalized", descriptorSha256: "a".repeat(64), baselineSha256: "b".repeat(64),
       finalHostSha256: "c".repeat(64), workspaceId: randomUUID(), leaseId: randomUUID(), providerLeaseId: "kept", remoteCwd: "/workspace",
       resourceDisposition: "keep_running",
@@ -368,10 +385,22 @@ describe("native environment release scheduling", () => {
     await start(); await flush(); expect(release).not.toHaveBeenCalled();
     expect((await environmentService(db).getLeaseById(acquired.id))?.status).toBe("retained"); await quiet();
   });
+  it.each(["failed", "cancelled"] as const)("stops a %s run despite its selected warm policy", async status => {
+    const binding = await committed();
+    await db.update(heartbeatRuns).set({ status, runnerProfileJson: { nativeResourceDisposition: "keep_running" } })
+      .where(eq(heartbeatRuns.id, binding.runId));
+    const acquired = await environmentService(db).acquireLease({ companyId, environmentId, heartbeatRunId: binding.runId,
+      issueId: binding.issueId, leasePolicy: "reuse_by_environment", provider: "local", providerLeaseId: randomUUID() });
+    await start(); await flush();
+    expect(release).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ resourceDisposition: "stop_and_retain" }));
+    expect((await environmentService(db).getLeaseById(acquired.id))?.status).toBe("released");
+    expect((await read(binding.runId)).status).toBe(status);
+    await quiet();
+  });
   it.each([true, false])("delegates only periodic environment settlement, keeping manual behavior and other callbacks: %s", async delegated => {
     const binding = await committed(), acquired = await lease(binding);
     const runtimeRelease = vi.spyOn(workspaceRuntime, "releaseRuntimeServicesForRun");
-    const runtime = environmentRuntimeService(db, { drivers: ["local", "sandbox"].map(driver => ({ driver, releaseRunLease: release, retryPendingSandboxTeardown: stopOnly }) as EnvironmentDriver) });
+    const runtime = environmentRuntimeService(db, { drivers: ["local", "sandbox"].map(driver => ({ driver, releaseRunLease: release, retryPendingSandboxTeardown: stopOnly }) as unknown as EnvironmentRuntimeDriver) });
     await heartbeatService(db, { environmentRuntime: runtime }).reapOrphanedRuns({ staleThresholdMs: 300_000,
       skipScheduledRetryCancellation: true, skipCapturedInstructionCommit: true, skipInstructionDirectoryCleanup: true,
       skipStoppedInstructionCollection: true, skipCancelledWorkspacePreservation: true, skipObsoletePolicyReviews: true,
