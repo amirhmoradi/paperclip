@@ -33,6 +33,7 @@ import { isSupersededConversationRun } from "./agent-conversations.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
+import { readDispositionRepairDurableWaitingState } from "./recovery/disposition-repair.js";
 import { alias } from "drizzle-orm/pg-core";
 
 /** An operator records observed outcomes; this is not permission to blindly retry. */
@@ -616,6 +617,10 @@ export async function settleUnrecoverableExecutions(
           !["done", "cancelled"].includes(task.status) &&
           (!task.executionRunId || task.executionRunId === run.id) &&
           (!task.checkoutRunId || task.checkoutRunId === run.id);
+        // A review handoff waiting on a card or approval is a recorded
+        // disposition. Keep the hold, but do not overwrite the parked status.
+        const parked = current && task.status === "in_review" &&
+          (await readDispositionRepairDurableWaitingState(tx as unknown as Db, { issue: task })).hasDurableWaitingPath;
         const note = current
           ? hasWorkspaceRestoreFailure(run.resultJson)
             ? "Workspace repair required. Verify safe staging or repair before continuing. Saved work and approval decisions remain in force."
@@ -633,7 +638,7 @@ export async function settleUnrecoverableExecutions(
           const [projected] = await tx
             .update(issues)
             .set({
-              status: "blocked",
+              ...(parked ? {} : { status: "blocked" }),
               executionRunId: null,
               checkoutRunId: null,
               updatedAt: now,
@@ -641,10 +646,10 @@ export async function settleUnrecoverableExecutions(
             .where(eq(issues.id, task.id)).returning();
           // Only a transition owned by this failure grants a recovery receipt.
           // An already-blocked task may have a separate human/dependency hold.
-          if (task.status !== "blocked" && run.runtimeMode === "native") {
+          if (!parked && task.status !== "blocked" && run.runtimeMode === "native") {
             nativeFailureBlock = { runId: run.id, statusVersion: projected!.statusVersion };
           }
-          if (task.status !== "blocked" && isInterruptedNativePreparationCandidate(run)) {
+          if (!parked && task.status !== "blocked" && isInterruptedNativePreparationCandidate(run)) {
             nativeBootstrapFailureBlock = { runId: run.id, statusVersion: projected!.statusVersion, previousStatus: task.status };
           }
         }

@@ -55,6 +55,9 @@ export function legacyExecutionNeedsReconciliation(
     return false;
   // A fresh model turn cannot repair or verify unrestored files.
   if (run.resultJson?.workspaceRestoreFailure === "restore_unsafe_archive" || hasRequiredWorkspaceRecovery(run.resultJson)) return true;
+  // The repair dispatch gate cancels this run before the adapter is contacted,
+  // because the task already records a disposition. There is nothing to reconcile.
+  if (run.status === "cancelled" && run.errorCode === "legacy_disposition_repair_suppressed") return false;
   // A fresh conversation turn lets the agent decide what remains. The retry
   // scheduler, not an action-outcome hold, owns the automatic attempt limit.
   if (hasConversationContinuationPolicy(run.resultJson)) return false;

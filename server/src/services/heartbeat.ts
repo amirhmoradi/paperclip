@@ -2866,9 +2866,15 @@ export function heartbeatService(
           return { dispatched: false };
         const repairBlock = await recovery.legacyRepairDispatchBlock(run.id);
         if (repairBlock) {
+          // Withdrawn before adapter bootstrap: no process was started, so the
+          // run carries its stop proof itself. Without it the agent's pause
+          // waits forever for a process exit (ubuntu-desktop-init patch 0016).
+          const withdrawnAt = new Date();
           const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
-            finishedAt: new Date(), errorCode: "legacy_disposition_repair_suppressed",
+            finishedAt: withdrawnAt, errorCode: "legacy_disposition_repair_suppressed",
             error: `Disposition repair suppressed: ${repairBlock}`,
+            resultJson: { executionCancellation: { state: "acknowledged", acknowledgedAt: withdrawnAt.toISOString(),
+              proof: "dispatch_gate_no_process" } },
           });
           if (cancelled.updated) {
             await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: new Date(), error: repairBlock });

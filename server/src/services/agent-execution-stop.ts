@@ -51,6 +51,11 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
     }
     if (processAlive || groupAlive) return false;
     if (run.status !== "cancelled" || !run.startedAt) continue;
+    // A disposition repair withdrawn at the final dispatch gate never started a
+    // process; runs recorded before the gate wrote its own stop proof carry
+    // only the error code (ubuntu-desktop-init patch 0016).
+    if (run.runtimeMode === "legacy" && run.errorCode === "legacy_disposition_repair_suppressed" &&
+        !run.processPid && !run.processGroupId && !run.processStartedAt && !run.sessionIdAfter) continue;
     if (run.runtimeMode === "native" && !run.processPid && !run.processGroupId &&
         !await hasNativeLocalProcessStop(db, run.companyId, run.id) &&
         !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return false;
