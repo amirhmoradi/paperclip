@@ -311,13 +311,13 @@ export async function terminalizeLegacyExecution(input: {
                 sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}`),
               sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
             ),
-            legacyRunDispositionRecorded(run.id),
             and(
               eq(issueRecoveryActions.cause, LEGACY_RECOVERY_CAUSE),
               eq(issueRecoveryActions.fingerprint, `legacy-execution:${run.id}`),
               sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
               sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
             ),
+            legacyRunDispositionRecorded(run.id),
           ),
         )).limit(1);
       if (reconciled) return updated;

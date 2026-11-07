@@ -343,7 +343,7 @@ export interface PluginInstallOptions {
 
   /**
    * Version specifier passed to npm install (e.g. "^1.2.0", "latest").
-   * Ignored when localPath is set.
+   * Defaults to "latest". Ignored when localPath is set.
    */
   version?: string;
 
@@ -666,6 +666,23 @@ export interface PluginLoader {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * Build the spec passed to `npm install` for an npm-sourced plugin.
+ *
+ * With no version this pins the `latest` dist-tag. A bare package name would
+ * make npm keep the range already saved in the plugin dir's package.json, and
+ * for a 0.x package a saved `^0.4.6` never reaches 0.5.x, so an upgrade or
+ * reinstall without a version would silently stay on the old minor.
+ *
+ * Only a plain registry name gets `@latest`. A name that already carries a
+ * version (the CLI documents `plugin install @acme/plugin-linear@1.2`) or is
+ * not a registry name is passed through as before.
+ */
+export function buildNpmInstallSpec(packageName: string, version?: string): string {
+  if (version) return `${packageName}@${version}`;
+  return /^(@[^/@\s]+\/)?[^/@\s]+$/.test(packageName) ? `${packageName}@latest` : packageName;
+}
 
 /**
  * Check whether a package name matches the Paperclip plugin naming convention.
@@ -1253,7 +1270,7 @@ export function pluginLoader(
       );
     } else {
       // npm install
-      const spec = version ? `${packageName}@${version}` : packageName!;
+      const spec = buildNpmInstallSpec(packageName!, version);
 
       log.info(
         { spec, installDir: targetInstallDir },
