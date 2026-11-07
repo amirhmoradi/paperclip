@@ -2358,6 +2358,19 @@ export async function ensureGitWorktreeBranchCoherent(input: {
     !evidence.provenance.sameHead &&
     evidence.provenance.actualHeadSha
   ) {
+    // An agent-made worktree under the run scratch directory keeps the branch
+    // "used by worktree" after the directory is gone, which makes the checkout
+    // below fail forever. Dropping stale registrations first is safe: git only
+    // forgets worktrees whose directory no longer exists
+    // (ubuntu-desktop-init patch 0017).
+    await recordGitOperation(input.recorder, {
+      phase: "worktree_prepare",
+      args: ["worktree", "prune"],
+      cwd: input.repoRoot,
+      metadata: { repoRoot: input.repoRoot, worktreePath: input.worktreePath, expectedBranchName, detachedHeadRepair: true },
+      successMessage: `Pruned stale git worktree registrations in ${input.repoRoot}\n`,
+      failureLabel: "git worktree prune",
+    }).catch(() => undefined);
     try {
       await recordGitOperation(input.recorder, {
         phase: "worktree_prepare",
