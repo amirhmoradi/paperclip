@@ -44,6 +44,12 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
   ): Promise<boolean> {
     if (options.resumingAdmittedRun || options.conversation) return false;
     if (run.invocationSource === "on_demand" && run.triggerDetail === "manual") return false;
+    // "Retry now" on a parked provider-limit retry is the operator saying the
+    // allowance is back (another account, a raised limit, a reset the provider
+    // never reported). Re-holding it until the assumed reset would make the
+    // button a no-op, and the run itself re-records the limit if they were
+    // wrong. (ubuntu-desktop-init patch 0019)
+    if (typeof parseObject(run.contextSnapshot).retryNowRequestedAt === "string") return false;
     if (parseObject(parseObject(agent.runtimeConfig).aiConnection).mode === "router") return false;
     const now = new Date();
     const cooldown = await agentProviderLimitCooldown(db, {

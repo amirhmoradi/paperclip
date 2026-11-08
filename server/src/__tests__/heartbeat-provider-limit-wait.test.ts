@@ -194,4 +194,24 @@ describePostgres("heartbeat provider usage limit wait", () => {
       retryability: "unknown", message: "ACP agent reported a terminal limit failure." } } }]);
     expect(dispatched.has((await wake(unrelated)).id)).toBe(true);
   }, 60_000);
+
+  it("dispatches a retry the operator asked for with Retry now despite a live limit", async () => {
+    // The parked retry carries the Retry now stamp retryScheduledRetryNow()
+    // writes; before the fix the gate cancelled it again until the assumed
+    // reset, so the button did nothing (ubuntu-desktop-init patch 0019).
+    const f = await seed([rateLimited(16)]);
+    const run = await heartbeat.wakeup(f.agentId, {
+      source: "automation", triggerDetail: "system", reason: "provider_limit_retry", payload: { issueId: f.issueId },
+      contextSnapshot: { issueId: f.issueId, retryNowRequestedAt: new Date().toISOString(), retryNowRequestedByActorType: "user" },
+    });
+    expect(run).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    const [finished] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+    expect(finished.errorCode).not.toBe("provider_limit_wait");
+    expect(dispatched.has(finished.id)).toBe(true);
+
+    // Without the stamp the same wake is still held.
+    const held = await wake(await seed([rateLimited(16)]));
+    expect(held.errorCode).toBe("provider_limit_wait");
+  }, 60_000);
 });
