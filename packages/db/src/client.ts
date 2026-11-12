@@ -163,6 +163,14 @@ export interface DatabaseClientOptions {
    * `postgres.js`).
    */
   applicationName?: string;
+  /**
+   * PostgreSQL `idle_in_transaction_session_timeout` for every pooled
+   * session, in seconds; `0` disables it (the PostgreSQL default). A
+   * transaction that stops issuing statements for this long is terminated by
+   * the server, so a pool wedged by transactions waiting on something that
+   * never arrives fails loudly instead of holding every connection forever.
+   */
+  idleInTransactionTimeoutSeconds?: number;
 }
 
 /**
@@ -175,6 +183,16 @@ export interface DatabaseClientOptions {
 export const DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS = 60;
 /** `application_name` reported to PostgreSQL unless `DATABASE_APPLICATION_NAME` overrides it. */
 export const DEFAULT_DATABASE_APPLICATION_NAME = "paperclip";
+/**
+ * A pooled transaction idle for this many seconds is terminated by PostgreSQL
+ * unless `DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS` says otherwise (`0`
+ * disables). Paperclip's pooled transactions are short; the one way a
+ * transaction idles for minutes is a deadlock — on 2026-11-10 eleven dispatch
+ * transactions each waited for a second pooled connection while holding one,
+ * and the instance answered nothing for twenty hours. Dedicated connections
+ * that hold a long advisory lock or stream a file opt out below.
+ */
+export const DEFAULT_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS = 300;
 
 function envBoolean(env: NodeJS.ProcessEnv, name: string): boolean | undefined {
   const value = env[name]?.trim().toLowerCase();
@@ -231,6 +249,9 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
   if (maxLifetimeSeconds !== undefined) options.maxLifetimeSeconds = maxLifetimeSeconds;
   const applicationName = envNonEmptyString(env, "DATABASE_APPLICATION_NAME");
   if (applicationName !== undefined) options.applicationName = applicationName;
+  // `0` is allowed here: it disables the server-side timeout (the PostgreSQL default).
+  const idleInTransactionTimeoutSeconds = envNonNegativeInteger(env, "DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS");
+  if (idleInTransactionTimeoutSeconds !== undefined) options.idleInTransactionTimeoutSeconds = idleInTransactionTimeoutSeconds;
   return options;
 }
 
@@ -246,6 +267,8 @@ export function resolveDatabaseClientOptions(options: DatabaseClientOptions): Da
     ...options,
     idleTimeoutSeconds: options.idleTimeoutSeconds ?? DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
     applicationName: options.applicationName ?? DEFAULT_DATABASE_APPLICATION_NAME,
+    idleInTransactionTimeoutSeconds:
+      options.idleInTransactionTimeoutSeconds ?? DEFAULT_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS,
   };
 }
 
@@ -256,9 +279,14 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
   if (options.idleTimeoutSeconds !== undefined) driverOptions.idle_timeout = options.idleTimeoutSeconds;
   if (options.connectTimeoutSeconds !== undefined) driverOptions.connect_timeout = options.connectTimeoutSeconds;
   if (options.maxLifetimeSeconds !== undefined) driverOptions.max_lifetime = options.maxLifetimeSeconds;
-  if (options.applicationName !== undefined) {
-    driverOptions.connection = { application_name: options.applicationName };
+  // Startup parameters: PostgreSQL accepts any run-time setting here, so the
+  // timeout applies to every session the pool opens, with no per-session SET.
+  const connection: Record<string, string> = {};
+  if (options.applicationName !== undefined) connection.application_name = options.applicationName;
+  if (options.idleInTransactionTimeoutSeconds !== undefined && options.idleInTransactionTimeoutSeconds > 0) {
+    connection.idle_in_transaction_session_timeout = `${options.idleInTransactionTimeoutSeconds}s`;
   }
+  if (Object.keys(connection).length > 0) driverOptions.connection = connection;
   return driverOptions;
 }
 
@@ -380,8 +408,11 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
   // that know the complete operation is idempotent.
   const db = installDatabaseWorkSignals(drizzlePg(sql, { schema }), owner);
   installDatabaseResponseCapture(db, schema);
+  // The advisory-lock connection holds its transaction for as long as the
+  // finalization takes; the idle-in-transaction timeout must not cut it.
   dedicatedDbFactories.set(db, () => createDbClient(url, {
     ...resolved, maxConnections: 1, applicationName: "paperclip-workspace-finalization-lock",
+    idleInTransactionTimeoutSeconds: 0,
   }, db));
   ownedDatabaseListenerFactories.set(db, () => createDbClient(url, {
     ...resolved, maxConnections: 1,
@@ -392,8 +423,12 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
   checkpointDbFactories.set(db, () => createDbClient(url, {
     ...resolved, maxConnections: CHECKPOINT_POOL_MAX_CONNECTIONS, applicationName: "paperclip-runner-checkpoint",
   }, db));
+  // File publication holds its lock while bytes move to a possibly slow
+  // object store; a stalled transfer is reported by that code path, not by
+  // PostgreSQL cutting the session under it.
   fileStorageDbFactories.set(db, () => createDbClient(url, {
     ...resolved, maxConnections: 2, applicationName: "paperclip-file-storage",
+    idleInTransactionTimeoutSeconds: 0,
   }, db));
   return db;
 }

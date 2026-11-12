@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_DATABASE_APPLICATION_NAME,
+  DEFAULT_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS,
   DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
   databaseClientOptionsFromEnv,
   postgresJsOptions,
@@ -93,6 +94,29 @@ describe("databaseClientOptionsFromEnv", () => {
       connection: { application_name: "paperclip-web" },
     });
   });
+
+  it("parses the idle-in-transaction timeout, accepting 0 as disabled", () => {
+    expect(databaseClientOptionsFromEnv({ DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS: "120" }))
+      .toEqual({ idleInTransactionTimeoutSeconds: 120 });
+    expect(databaseClientOptionsFromEnv({ DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS: "0" }))
+      .toEqual({ idleInTransactionTimeoutSeconds: 0 });
+    expect(() => databaseClientOptionsFromEnv({ DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS: "-5" })).toThrow(
+      /DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS/,
+    );
+  });
+
+  it("sends the idle-in-transaction timeout as a PostgreSQL startup parameter, and nothing when disabled", () => {
+    expect(postgresJsOptions({ applicationName: "paperclip", idleInTransactionTimeoutSeconds: 120 })).toEqual({
+      connection: { application_name: "paperclip", idle_in_transaction_session_timeout: "120s" },
+    });
+    expect(postgresJsOptions({ idleInTransactionTimeoutSeconds: 45 })).toEqual({
+      connection: { idle_in_transaction_session_timeout: "45s" },
+    });
+    expect(postgresJsOptions({ applicationName: "paperclip", idleInTransactionTimeoutSeconds: 0 })).toEqual({
+      connection: { application_name: "paperclip" },
+    });
+    expect(postgresJsOptions({ idleInTransactionTimeoutSeconds: 0 })).toEqual({});
+  });
 });
 
 describe("resolveDatabaseClientOptions", () => {
@@ -100,8 +124,23 @@ describe("resolveDatabaseClientOptions", () => {
     expect(resolveDatabaseClientOptions({})).toEqual({
       idleTimeoutSeconds: DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
       applicationName: DEFAULT_DATABASE_APPLICATION_NAME,
+      idleInTransactionTimeoutSeconds: DEFAULT_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS,
     });
     expect(postgresJsOptions(resolveDatabaseClientOptions(databaseClientOptionsFromEnv({})))).toEqual({
+      idle_timeout: DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
+      connection: {
+        application_name: DEFAULT_DATABASE_APPLICATION_NAME,
+        idle_in_transaction_session_timeout: `${DEFAULT_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS}s`,
+      },
+    });
+  });
+
+  it("lets the environment disable the idle-in-transaction timeout", () => {
+    expect(
+      postgresJsOptions(resolveDatabaseClientOptions(databaseClientOptionsFromEnv({
+        DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS: "0",
+      }))),
+    ).toEqual({
       idle_timeout: DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
       connection: { application_name: DEFAULT_DATABASE_APPLICATION_NAME },
     });
@@ -114,7 +153,12 @@ describe("resolveDatabaseClientOptions", () => {
         idleTimeoutSeconds: 0,
         applicationName: "paperclip-cli",
       }),
-    ).toEqual({ maxConnections: 3, idleTimeoutSeconds: 0, applicationName: "paperclip-cli" });
+    ).toEqual({
+      maxConnections: 3,
+      idleTimeoutSeconds: 0,
+      applicationName: "paperclip-cli",
+      idleInTransactionTimeoutSeconds: DEFAULT_DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS,
+    });
     expect(postgresJsOptions(resolveDatabaseClientOptions({ idleTimeoutSeconds: 0 }))).toMatchObject({
       idle_timeout: 0,
     });

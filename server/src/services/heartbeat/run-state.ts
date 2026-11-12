@@ -1267,13 +1267,20 @@ export function createHeartbeatRunState(db: Db) {
       .then((rows) => rows[0] ?? null);
   }
 
+  // `client` lets a caller that already holds a transaction read through it.
+  // Reading through the pool from inside a transaction asks for a second
+  // connection while holding one; when every pooled connection is held by a
+  // dispatch doing the same, nobody gets a second one and every transaction
+  // sits "idle in transaction" forever (2026-11-10: 11 dispatches wedged the
+  // instance for 20 h after a provider-limit reset woke them at once).
   async function getTaskSession(
     companyId: string,
     agentId: string,
     adapterType: string,
     taskKey: string,
+    client: Db = db,
   ) {
-    return db
+    return client
       .select()
       .from(agentTaskSessions)
       .where(
@@ -1547,6 +1554,8 @@ export function createHeartbeatRunState(db: Db) {
     explicitResumeSession: Awaited<
       ReturnType<typeof resolveExplicitResumeSessionOverride>
     > | null;
+    /** The caller's transaction, when it holds one (see getTaskSession). */
+    client?: Db;
   }) {
     if (
       await hasResolvableSessionWorkspaceCwd(
@@ -1563,6 +1572,7 @@ export function createHeartbeatRunState(db: Db) {
       input.agent.id,
       input.agent.adapterType,
       input.taskKey,
+      input.client ?? db,
     );
     const taskSessionParams = normalizeResumeParamsForAdapter(
       input.agent.adapterType,
