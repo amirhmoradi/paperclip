@@ -1,4 +1,3 @@
-import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -189,8 +188,12 @@ function ProjectTilePicker({
 
 /* ── List (issues) tab content ── */
 
+// A project's list shows every task the project owns. The "show agent-created
+// tasks" collection filter is for the inbox-style Tasks page; here it hid
+// nearly everything (agents create most tasks in this deployment: Vernixa's
+// brand project listed 100 tasks and showed 3) and a saved view state kept it
+// hidden even after the filter popover was checked (ubuntu-desktop-init 0022).
 function ProjectIssuesList({ projectId, companyId }: { projectId: string; companyId: string }) {
-  const showAgentCreatedTasks = useShowAgentCreatedTasks(companyId, "paperclip:project-issues-view");
   const queryClient = useQueryClient();
 
   const { data: agents } = useQuery({
@@ -222,8 +225,8 @@ function ProjectIssuesList({ projectId, companyId }: { projectId: string; compan
   });
 
   const issuesQuery = useQuery({
-    queryKey: [...queryKeys.issues.listByProject(companyId, projectId), showAgentCreatedTasks],
-    queryFn: () => issuesApi.listAll(companyId, { projectId, includeRoutineExecutions: true, includeAgentCreatedTasks: showAgentCreatedTasks }),
+    queryKey: [...queryKeys.issues.listByProject(companyId, projectId), "all-creators"],
+    queryFn: () => issuesApi.listAll(companyId, { projectId, includeRoutineExecutions: true, includeAgentCreatedTasks: true }),
     enabled: !!companyId,
   });
   const { data: issues } = issuesQuery;
@@ -245,7 +248,6 @@ function ProjectIssuesList({ projectId, companyId }: { projectId: string; compan
       projects={projects}
       liveIssueIds={liveIssueIds}
       projectId={projectId}
-      enableAgentCreatedVisibilityFilter
       viewStateKey="paperclip:project-issues-view"
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
     />

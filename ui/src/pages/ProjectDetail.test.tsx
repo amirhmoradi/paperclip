@@ -315,6 +315,42 @@ describe("ProjectDetail", () => {
     });
   });
 
+  it("lists every task the project owns, agent-created ones included, and offers no creator-visibility filter", async () => {
+    mockLocation.pathname = "/projects/project-1/issues";
+    localStorage.setItem(
+      "paperclip:task-collection:v1:company-1:paperclip%3Aproject-issues-view",
+      JSON.stringify({ version: 1, companyId: "company-1", collectionKey: "paperclip:project-issues-view", viewState: { showAgentCreatedTasks: false } }),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    try {
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <ProjectDetail />
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      expect(mockIssuesApi.listAll).toHaveBeenCalledWith("company-1", {
+        projectId: "project-1",
+        includeRoutineExecutions: true,
+        includeAgentCreatedTasks: true,
+      });
+      const props = mockIssuesList.mock.calls.at(-1)?.[0];
+      expect(props).toEqual(expect.objectContaining({ projectId: "project-1" }));
+      expect(props).not.toHaveProperty("enableAgentCreatedVisibilityFilter");
+    } finally {
+      localStorage.clear();
+      queryClient.clear();
+    }
+  });
+
   it("keeps Timeline out of the project task-list controls", async () => {
     mockLocation.pathname = "/projects/project-1/issues";
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
