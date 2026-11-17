@@ -629,6 +629,40 @@ describe("plugin-worker-manager stderr failure context", () => {
       await handle.stop().catch(() => undefined);
     }
   });
+
+  it("admits company-neutral calls without an invocation id while company and agent invocations are active", async () => {
+    const httpFetch = vi.fn(async () => ({ status: 200 }));
+    const companiesList = vi.fn(async () => []);
+    const handle = createPluginWorkerHandle("test.plugin", {
+      entrypointPath: INVOCATION_SCOPE_WORKER_ENTRYPOINT, manifest: TEST_MANIFEST, config: {},
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" }, apiVersion: 1,
+      hostHandlers: { "http.fetch": httpFetch as never, "companies.list": companiesList as never },
+    });
+    try {
+      await handle.start();
+      // A background loop's fetch names no company; the in-flight getData and
+      // agent tool call must not turn it into an INVOCATION_SCOPE_DENIED.
+      await expect(handle.call("getData", {
+        key: "probe", companyId: "company-1", params: { mode: "omit", hostMethod: "http.fetch" },
+      } as HostToWorkerMethods["getData"][0])).resolves.toEqual({ status: 200 });
+      await expect(handle.call("executeTool", {
+        toolName: "probe", parameters: { mode: "omit", hostMethod: "http.fetch" },
+        runContext: { companyId: "company-1", agentId: "agent-1", runId: "run-1" },
+      } as HostToWorkerMethods["executeTool"][0])).resolves.toEqual({ status: 200 });
+      expect(httpFetch).toHaveBeenCalledTimes(2);
+      for (const call of httpFetch.mock.calls as unknown[][]) expect(call[1]).toEqual({});
+
+      // The wildcard still needs a host-issued scope.
+      await expect(handle.call("getData", {
+        key: "probe", companyId: "company-1", params: { mode: "omit", hostMethod: "companies.list" },
+      } as HostToWorkerMethods["getData"][0])).rejects.toMatchObject({
+        code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED,
+      });
+      expect(companiesList).not.toHaveBeenCalled();
+    } finally {
+      await handle.stop().catch(() => undefined);
+    }
+  });
 });
 
 

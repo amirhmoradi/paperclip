@@ -2851,11 +2851,29 @@ export function createPluginWorkerHandle(
     return null;
   }
 
+  /**
+   * Whether the governed-access gate treats a worker→host call as company-scoped
+   * at all — a single company or the wildcard — mirroring host-client-factory.ts
+   * `requestedCompanyScope` returning anything but "none". A call that names no
+   * company (`http.fetch`, instance-scoped state) has no company or agent to
+   * attribute, so a worker timer issuing one is never refused just because some
+   * unrelated invocation (an event notification, an agent's tool call) happens
+   * to be in flight.
+   */
+  function referencesCompanyScope(method: string, params: unknown): boolean {
+    if (method === "companies.list") return true;
+    if (!isRecord(params)) return false;
+    if (readNonEmptyString(params.companyId) || params.scopeKind === "company") return true;
+    return method === "events.subscribe" && isRecord(params.filter) &&
+      readNonEmptyString(params.filter.companyId) !== null;
+  }
+
   function contextForWorkerMessage(message: JsonRpcRequest | JsonRpcNotification): WorkerHostCallContext {
     const invocationId = readNonEmptyString(
       (message as { paperclipInvocationId?: unknown }).paperclipInvocationId,
     );
     if (!invocationId) {
+      if (!referencesCompanyScope(message.method, (message as { params?: unknown }).params)) return {};
       if (Array.from(activeInvocations.values()).some(entry => entry.scope.agentOrigin)) {
         return { invalidInvocationScope: true };
       }
