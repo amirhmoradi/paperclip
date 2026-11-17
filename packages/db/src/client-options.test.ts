@@ -117,6 +117,12 @@ describe("databaseClientOptionsFromEnv", () => {
     });
     expect(postgresJsOptions({ idleInTransactionTimeoutSeconds: 0 })).toEqual({});
   });
+
+  it("sends a dedicated pool's statement timeout as a startup parameter", () => {
+    expect(postgresJsOptions({ applicationName: "paperclip-controller-instance-lease", statementTimeoutMs: 8_000 })).toEqual({
+      connection: { application_name: "paperclip-controller-instance-lease", statement_timeout: "8000" },
+    });
+  });
 });
 
 describe("resolveDatabaseClientOptions", () => {
