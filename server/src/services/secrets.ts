@@ -1229,6 +1229,24 @@ export function secretService(db: Db | DbTransaction) {
     return secret;
   }
 
+  // A save sends the whole config, so a reference left behind by a deleted
+  // secret fails the write even when the caller only touched another key.
+  // Name the binding, or the 404 reads as if the secret being added is missing.
+  async function assertBoundSecretInCompany(companyId: string, secretId: string, configPath: string) {
+    try {
+      return await assertSecretInCompany(companyId, secretId);
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 404 && error.details === undefined) {
+        throw notFound(
+          `Secret not found for ${configPath}: the secret it references no longer exists. ` +
+            `Remove ${configPath} or bind it to another secret.`,
+          { code: "binding_secret_missing", configPath, secretId },
+        );
+      }
+      throw error;
+    }
+  }
+
   async function getProviderConfigById(id: string) {
     return db
       .select()
@@ -1956,7 +1974,7 @@ export function secretService(db: Db | DbTransaction) {
         continue;
       }
 
-      await assertSecretInCompany(companyId, binding.secretId);
+      await assertBoundSecretInCompany(companyId, binding.secretId, `${opts?.fieldPath ?? "env"}.${key}`);
       normalized[key] = {
         type: "secret_ref",
         secretId: binding.secretId,
@@ -2030,7 +2048,7 @@ export function secretService(db: Db | DbTransaction) {
     }
     const binding = canonicalizeBinding(parsed.data as EnvBinding);
     if (binding.type === "secret_ref") {
-      await assertSecretInCompany(companyId, binding.secretId);
+      await assertBoundSecretInCompany(companyId, binding.secretId, input.key);
       return {
         type: "secret_ref",
         secretId: binding.secretId,

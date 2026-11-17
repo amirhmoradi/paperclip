@@ -1243,6 +1243,30 @@ describeEmbeddedPostgres("secretService", () => {
     expect(secret?.status).toBe("active");
   });
 
+  it("names the env key whose secret no longer exists when a config save is refused", async () => {
+    // A save carries every binding, so a reference left by a deleted secret
+    // refuses a write that only added another key. The 404 has to say which.
+    const companyId = await seedCompany();
+    const svc = secretService(db);
+    const live = await svc.create(companyId, {
+      name: `live-${randomUUID()}`,
+      provider: "local_encrypted",
+      value: "runtime-secret",
+    });
+    const goneId = randomUUID();
+
+    await expect(svc.normalizeAdapterConfigForPersistence(companyId, {
+      env: {
+        NEW_KEY: { type: "secret_ref", secretId: live.id },
+        STALE_KEY: { type: "secret_ref", secretId: goneId },
+      },
+    })).rejects.toMatchObject({
+      status: 404,
+      message: expect.stringMatching(/^Secret not found for env\.STALE_KEY:/),
+      details: { code: "binding_secret_missing", configPath: "env.STALE_KEY", secretId: goneId },
+    });
+  });
+
   it("validates the access namespace as agent-only with env-style aliases", async () => {
     const companyId = await seedCompany();
     const svc = secretService(db);
