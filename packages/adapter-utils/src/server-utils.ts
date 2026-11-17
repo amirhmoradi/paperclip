@@ -724,6 +724,12 @@ type PaperclipWakeBlockerStall = {
   };
 };
 
+/** `issue_blocked_without_blockers`: the issue sat blocked past the quiet threshold with nothing to wait on. */
+type PaperclipWakeBlockedWithoutBlockers = {
+  blockedSince: string | null;
+  quietThresholdHours: number | null;
+};
+
 type PaperclipWakeBlockerSummary = {
   id: string | null;
   identifier: string | null;
@@ -838,6 +844,7 @@ type PaperclipWakePayload = {
   childIssueSummaries: PaperclipWakeChildIssueSummary[];
   childIssueSummaryTruncated: boolean;
   blockerStall: PaperclipWakeBlockerStall | null;
+  blockedWithoutBlockers: PaperclipWakeBlockedWithoutBlockers | null;
   commentIds: string[];
   latestCommentId: string | null;
   comments: PaperclipWakeComment[];
@@ -1364,6 +1371,16 @@ function normalizePaperclipWakeBlockerStall(value: unknown): PaperclipWakeBlocke
       ownerType: text(action.ownerType),
       nextAction: text(action.nextAction),
     },
+  };
+}
+
+function normalizePaperclipWakeBlockedWithoutBlockers(value: unknown): PaperclipWakeBlockedWithoutBlockers | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const wake = parseObject(value);
+  const hours = asNumber(wake.quietThresholdHours, 0);
+  return {
+    blockedSince: asString(wake.blockedSince, "").trim() || null,
+    quietThresholdHours: hours > 0 ? hours : null,
   };
 }
 
@@ -1941,6 +1958,7 @@ export function normalizePaperclipWakePayload(
       false,
     ),
     blockerStall: normalizePaperclipWakeBlockerStall(payload.blockerStall),
+    blockedWithoutBlockers: normalizePaperclipWakeBlockedWithoutBlockers(payload.blockedWithoutBlockers),
     commentIds,
     latestCommentId: asString(payload.latestCommentId, "").trim() || null,
     comments,
@@ -3156,6 +3174,22 @@ function renderPaperclipWakePromptBody(
       `- Escalate: comment on this issue with what is stuck and what the board must do on ${label} (its Retry or reassignment), so the board sees it here.`,
       `- Block this issue with a reason that names ${label} and its recovery action, if nothing else can move until the board acts.`,
       `Do not redo ${label}'s work yourself while it is assigned, and do not wait silently.`,
+    );
+  }
+
+  if (normalized.blockedWithoutBlockers) {
+    const blocked = normalized.blockedWithoutBlockers;
+    lines.push(
+      "",
+      "## Blocked with nothing to wait on",
+      "",
+      `This issue has been blocked${blocked.blockedSince ? ` since ${blocked.blockedSince}` : ""}${blocked.quietThresholdHours ? ` (over ${blocked.quietThresholdHours}h)` : ""} with no blocking issue, open question or approval, so nothing will wake it.`,
+      "",
+      "Choose one, then stop:",
+      "- Add the issue it waits on as a first-class blocker (blockedByIssueIds).",
+      "- Open a typed interaction or approval for the person whose answer it waits on.",
+      "- Move the issue to todo and continue, or to done if the work is finished.",
+      "Do not re-block it without recording what it waits on: Paperclip will not wake you again for that and will ask the board instead.",
     );
   }
 

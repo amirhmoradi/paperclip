@@ -201,7 +201,7 @@ import {
   type AgentOrgRow,
 } from "../agent-invokability.js";
 import { supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
-import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike } from "@paperclipai/shared";
+import { ISSUE_BLOCKED_WITHOUT_BLOCKERS_WAKE_REASON, ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike } from "@paperclipai/shared";
 import { retryChatControlAdmission } from "../chat-control-admission-retry.js";
 
 import type { HeartbeatServiceOptions } from "../heartbeat.js";
@@ -956,7 +956,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   /** System continuations that only make sense for an open task. */
   const SYSTEM_CONTINUATION_WAKE_REASONS = new Set(["issue_recovery_action_restored", "issue_continuation_needed",
-    "issue_assignment_recovery", ISSUE_BLOCKER_STALLED_WAKE_REASON, "issue_children_completed"]);
+    "issue_assignment_recovery", ISSUE_BLOCKER_STALLED_WAKE_REASON, ISSUE_BLOCKED_WITHOUT_BLOCKERS_WAKE_REASON,
+    "issue_children_completed"]);
 
   /**
    * Cancels a system continuation whose task closed while it was queued,

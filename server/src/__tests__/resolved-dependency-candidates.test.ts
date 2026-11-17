@@ -40,6 +40,17 @@ describeIssueRecovery("resolved dependency candidates", () => {
     expect(current).toEqual(await candidates(f.companyId, earlierPredicate));
     expect(current).toHaveLength(10);
   });
+  it("also selects a blocked cycle with no blocker at all, so its quiet-threshold wake is reached", async () => {
+    const f = await state.fixture();
+    const [withCycle, withoutCycle] = await state.db.insert(issues).values([
+      { companyId: f.companyId, title: "Blocked, nothing recorded", status: "blocked", assigneeAgentId: f.agentId,
+        blockedTransitionAt: new Date(Date.now() - 25 * 60 * 60_000) },
+      { companyId: f.companyId, title: "Blocked before cycles were stamped", status: "blocked", assigneeAgentId: f.agentId },
+    ]).returning({ id: issues.id });
+    const ids = (await candidates(f.companyId, resolvedDependencyCandidate)).map(row => row.id);
+    expect(ids).toContain(withCycle!.id);
+    expect(ids).not.toContain(withoutCycle!.id);
+  });
   it("probes the relations of each task, whatever the planner statistics say", async () => {
     const small = await state.fixture();
     await blockedGraph(small.companyId, small.agentId, 8);

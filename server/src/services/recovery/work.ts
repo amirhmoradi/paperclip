@@ -25,12 +25,15 @@ const STALE_DEFERRAL_MS = 10 * 60_000;
  * row of a task that is still deferring from ever looking stale. */
 const DEFERRAL_REFRESH_MS = STALE_DEFERRAL_MS / 2;
 
-export const resolvedDependencyCandidate = sql`exists (select 1 from ${issueRelations} r where r.company_id = ${issues.companyId}
-      and r.related_issue_id = ${issues.id} and r.type = 'blocks' offset 0)
-    and not exists (select 1 from ${issueRelations} r inner join ${issues} blocker
+// Every blocker done, or no blocker at all: a blocked cycle with nothing to
+// wait on is woken once it passes the quiet threshold (blocked-without-blockers.ts).
+export const resolvedDependencyCandidate = sql`(not exists (select 1 from ${issueRelations} r inner join ${issues} blocker
       on blocker.id = r.issue_id and blocker.company_id = r.company_id
       where r.company_id = ${issues.companyId} and r.related_issue_id = ${issues.id}
-        and r.type = 'blocks' and blocker.status <> 'done' offset 0)`;
+        and r.type = 'blocks' and blocker.status <> 'done' offset 0)
+    and (exists (select 1 from ${issueRelations} r where r.company_id = ${issues.companyId}
+      and r.related_issue_id = ${issues.id} and r.type = 'blocks' offset 0)
+      or ${issues.blockedTransitionAt} is not null))`;
 
 export function registerIssueRecoveryWork(
   db: Db,

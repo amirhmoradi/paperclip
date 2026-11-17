@@ -1,4 +1,11 @@
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
+import {
+  BLOCKED_WITHOUT_BLOCKERS_ATTENTION_ACTION,
+  BLOCKED_WITHOUT_BLOCKERS_ATTENTION_BODY,
+  BLOCKED_WITHOUT_BLOCKERS_QUIET_THRESHOLD_MS,
+  blockedWithoutBlockersWakeContext,
+  blockedWithoutBlockersWakeKey,
+} from "./blocked-without-blockers.js";
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { OWNER_UNPROVABLE_CAUSE } from "./owner-gone-attestation.js";
@@ -54,6 +61,7 @@ import {
   gte,
   inArray,
   isNotNull,
+  lt,
   isNull,
   not,
   notExists,
@@ -71,9 +79,11 @@ import {
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
   PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
+  ISSUE_BLOCKED_WITHOUT_BLOCKERS_WAKE_REASON,
   requiresExecutionReconciliation,
   type IssueCommentMetadata,
   type IssueCommentPresentation,
+  type IssueUnblockDescriptor,
 } from "@paperclipai/shared";
 import {
   agents,
@@ -1310,14 +1320,13 @@ export function recoveryService(
     return Boolean(run || deferredWake || nativeRecovery);
   }
 
-  async function wasBlockedByAssigneeAgent(
+  /** Whether the assignee agent itself (or its native run) opened this blocked cycle. */
+  async function wasCycleOpenedByAssigneeAgent(
     companyId: string,
     issueId: string,
     agentId: string,
-    blockedTransitionAt: Date | null,
-    blockerIssueIds: string[],
+    blockedTransitionAt: Date,
   ) {
-    if (!blockedTransitionAt) return false;
     const row = await db
       .select({
         actorType: activityLog.actorType,
@@ -1354,7 +1363,18 @@ export function recoveryService(
       row.actorId === "native-status-committer" && row.runAgentId === agentId &&
       details.source === "native_status_decision" && details.toStatus === "blocked" &&
       details.reasonCode !== "durable_dependency_blocker_bound";
-    if (!selfBlocked && !nativeSelfBlocked) return false;
+    return selfBlocked || nativeSelfBlocked;
+  }
+
+  async function wasBlockedByAssigneeAgent(
+    companyId: string,
+    issueId: string,
+    agentId: string,
+    blockedTransitionAt: Date | null,
+    blockerIssueIds: string[],
+  ) {
+    if (!blockedTransitionAt) return false;
+    if (!(await wasCycleOpenedByAssigneeAgent(companyId, issueId, agentId, blockedTransitionAt))) return false;
     const newlyCompletedBlocker = await db.select({ id: issues.id }).from(issues).where(and(
       eq(issues.companyId, companyId),
       inArray(issues.id, blockerIssueIds),
@@ -1390,6 +1410,47 @@ export function recoveryService(
       )
       .limit(1)
       .then((rows) => Boolean(rows[0]));
+  }
+
+  /** Any pending interaction or approval on the issue is something it waits on. */
+  async function hasPendingInteractionOrApproval(companyId: string, issueId: string) {
+    const [interaction, approval] = await Promise.all([
+      db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+        eq(issueThreadInteractions.companyId, companyId),
+        eq(issueThreadInteractions.issueId, issueId),
+        eq(issueThreadInteractions.status, "pending"),
+      )).limit(1),
+      db.select({ id: approvals.id }).from(issueApprovals)
+        .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
+        .where(and(
+          eq(issueApprovals.companyId, companyId),
+          eq(issueApprovals.issueId, issueId),
+          eq(approvals.companyId, companyId),
+          inArray(approvals.status, ["pending", "revision_requested"]),
+        )).limit(1),
+    ]);
+    return interaction.length > 0 || approval.length > 0;
+  }
+
+  /**
+   * Waits that are not first-class blockers but still wake the issue: an open
+   * child (issue_children_completed), an open recovery action (the board or
+   * the recovery owner acts on it).
+   */
+  async function hasOpenChildOrRecoveryAction(companyId: string, issueId: string) {
+    const [child, action] = await Promise.all([
+      db.select({ id: issues.id }).from(issues).where(and(
+        eq(issues.companyId, companyId),
+        eq(issues.parentId, issueId),
+        notInArray(issues.status, ["done", "cancelled"]),
+      )).limit(1),
+      db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.companyId, companyId),
+        eq(issueRecoveryActions.sourceIssueId, issueId),
+        inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      )).limit(1),
+    ]);
+    return child.length > 0 || action.length > 0;
   }
 
   /**
@@ -6116,6 +6177,183 @@ export function recoveryService(
     return result;
   }
 
+  /**
+   * A `blocked` issue with no first-class blocker has nothing that wakes it
+   * (ODIAA-2134 sat three days). Once its blocked cycle is past the quiet
+   * threshold and it waits on nothing else, its assignee agent is woken once
+   * per cycle to record the wait or move the issue. When that agent blocks it
+   * the same way again after the wake, the board gets one notice for that
+   * cycle instead of another wake, so the two cannot loop.
+   */
+  async function reconcileBlockedWithoutBlockers(
+    candidate: {
+      id: string;
+      companyId: string;
+      blockedTransitionAt: Date | null;
+      unblockDescriptor: IssueUnblockDescriptor | null;
+    },
+    agentId: string,
+    opts: ResolvedDependencyWakeBackstopOptions | undefined,
+  ) {
+    const { companyId, id: issueId } = candidate;
+    const cycle = candidate.blockedTransitionAt;
+    if (!cycle) return { outcome: "no_cycle" as const };
+    const dueAt = cycle.getTime() + BLOCKED_WITHOUT_BLOCKERS_QUIET_THRESHOLD_MS;
+    if (Date.now() < dueAt) {
+      opts?.onDeferredDeadline?.(dueAt);
+      return { outcome: "quiet" as const };
+    }
+    if (
+      (await hasActiveExecutionPath(companyId, issueId, agentId)) ||
+      (await hasQueuedIssueWake(companyId, issueId, agentId))
+    )
+      return { outcome: "live_path" as const };
+    if (await hasPendingInteractionOrApproval(companyId, issueId))
+      return { outcome: "interaction" as const };
+    // An unblock request owned by someone else already went to that owner.
+    const unblockOwner = candidate.unblockDescriptor?.owner;
+    if (
+      (unblockOwner && !(typeof unblockOwner === "object" && "agentId" in unblockOwner && unblockOwner.agentId === agentId)) ||
+      (await hasOpenChildOrRecoveryAction(companyId, issueId))
+    )
+      return { outcome: "waits_elsewhere" as const };
+    if (await isAutomaticRecoverySuppressedByPauseHold(db, companyId, issueId, treeControlSvc))
+      return { outcome: "pause_hold" as const };
+
+    const idempotencyKey = blockedWithoutBlockersWakeKey(issueId, cycle);
+    // A refused wake (skipped) is tried again; any other row is this cycle's wake.
+    const [existing] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.idempotencyKey, idempotencyKey),
+      sql`${agentWakeupRequests.status} <> 'skipped'`,
+    )).limit(1);
+    if (existing) return { outcome: "already_woken" as const };
+
+    const [priorWake] = await db.select({ id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt })
+      .from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.agentId, agentId),
+        eq(agentWakeupRequests.reason, ISSUE_BLOCKED_WITHOUT_BLOCKERS_WAKE_REASON),
+        sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+        sql`${agentWakeupRequests.status} <> 'skipped'`,
+        lt(agentWakeupRequests.requestedAt, cycle),
+      )).orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);
+    if (priorWake && (await wasCycleOpenedByAssigneeAgent(companyId, issueId, agentId, cycle))) {
+      // A person changing the issue's status since that wake starts over.
+      const [personMoved] = await db.select({ id: activityLog.id }).from(activityLog).where(and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "issue"),
+        eq(activityLog.entityId, issueId),
+        eq(activityLog.action, "issue.updated"),
+        eq(activityLog.actorType, "user"),
+        gt(activityLog.createdAt, priorWake.requestedAt),
+        sql`(${activityLog.details} ? 'status' or (${activityLog.details}->'changes') ? 'status')`,
+      )).limit(1);
+      if (!personMoved) {
+        const posted = await postBlockedWithoutBlockersAttention(companyId, issueId, agentId, cycle, priorWake.id, opts);
+        return { outcome: posted ? "attention_posted" as const : "attention_already_posted" as const };
+      }
+    }
+
+    const wakeContext = blockedWithoutBlockersWakeContext(cycle);
+    const source = opts?.source ?? "issue_graph_liveness.backstop";
+    try {
+      const wake = await deps.enqueueWakeup(agentId, {
+        source: "automation",
+        triggerDetail: "system",
+        reason: ISSUE_BLOCKED_WITHOUT_BLOCKERS_WAKE_REASON,
+        payload: { issueId, blockedWithoutBlockers: wakeContext },
+        idempotencyKey,
+        requestedByActorType: "system",
+        requestedByActorId: "issue_graph_liveness_backstop",
+        contextSnapshot: {
+          issueId,
+          taskId: issueId,
+          wakeReason: ISSUE_BLOCKED_WITHOUT_BLOCKERS_WAKE_REASON,
+          source,
+          blockedWithoutBlockers: wakeContext,
+        },
+        issueStateGuard: { statuses: ["blocked"], assigneeAgentId: agentId },
+      });
+      // Null is a normal deferral (for example wake-on-demand disabled).
+      if (!wake) return { outcome: "deferred" as const };
+      await logActivity(db, {
+        companyId,
+        actorType: "system",
+        actorId: "issue_graph_liveness_backstop",
+        agentId,
+        runId: opts?.runId ?? null,
+        action: "issue.blocked_without_blockers_wake_emitted",
+        entityType: "issue",
+        entityId: issueId,
+        details: { source, wakeupRunId: wake.id, idempotencyKey, blockedTransitionAt: cycle.toISOString() },
+      });
+      return { outcome: "woken" as const };
+    } catch (err) {
+      logger.warn(
+        { err, issueId, agentId, idempotencyKey, source },
+        "failed to enqueue blocked-without-blockers wake from issue graph liveness backstop",
+      );
+      return { outcome: "enqueue_failed" as const };
+    }
+  }
+
+  /** One board notice per blocked cycle; false when this cycle already has one. */
+  async function postBlockedWithoutBlockersAttention(
+    companyId: string,
+    issueId: string,
+    agentId: string,
+    cycle: Date,
+    priorWakeId: string,
+    opts: ResolvedDependencyWakeBackstopOptions | undefined,
+  ) {
+    const publications: ActivityPublication[] = [];
+    const posted = await db.transaction(async (tx) => {
+      // The issue row lock serializes two sweeps posting for the same cycle.
+      const [locked] = await tx.select({ blockedTransitionAt: issues.blockedTransitionAt }).from(issues)
+        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId), eq(issues.status, "blocked")))
+        .for("update");
+      if (!locked?.blockedTransitionAt || locked.blockedTransitionAt.getTime() !== cycle.getTime()) return false;
+      const [already] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "issue"),
+        eq(activityLog.entityId, issueId),
+        eq(activityLog.action, BLOCKED_WITHOUT_BLOCKERS_ATTENTION_ACTION),
+        sql`${activityLog.details} ->> 'blockedTransitionAt' = ${cycle.toISOString()}`,
+      )).limit(1);
+      if (already) return false;
+      const comment = await issueService(tx as unknown as Db).addComment(
+        issueId,
+        BLOCKED_WITHOUT_BLOCKERS_ATTENTION_BODY,
+        {},
+        {
+          authorType: "system",
+          presentation: compactRecoveryPresentation("Needs attention: blocked with nothing to wait on"),
+        },
+        tx,
+      );
+      await logActivity(tx as unknown as Db, {
+        companyId,
+        actorType: "system",
+        actorId: "issue_graph_liveness_backstop",
+        agentId,
+        runId: opts?.runId ?? null,
+        action: BLOCKED_WITHOUT_BLOCKERS_ATTENTION_ACTION,
+        entityType: "issue",
+        entityId: issueId,
+        details: {
+          source: opts?.source ?? "issue_graph_liveness.backstop",
+          commentId: comment.id,
+          priorWakeupRequestId: priorWakeId,
+          blockedTransitionAt: cycle.toISOString(),
+        },
+      }, publications);
+      return true;
+    });
+    for (const publication of publications) publishActivity(publication);
+    return posted;
+  }
+
   async function reconcileResolvedDependencyWakeBackstop(
     opts?: ResolvedDependencyWakeBackstopOptions,
   ) {
@@ -6128,6 +6366,10 @@ export function recoveryService(
       interactionSkipped: 0,
       pauseHoldSkipped: 0,
       notReadySkipped: 0,
+      blockedWithoutBlockersQuiet: 0,
+      blockedWithoutBlockersWaitSkipped: 0,
+      blockedWithoutBlockersWoken: 0,
+      blockedWithoutBlockersAttentionPosted: 0,
       candidateLimitSkipped: 0,
       deferredOrFailed: 0,
       enqueueFailed: 0,
@@ -6170,6 +6412,7 @@ export function recoveryService(
             identifier: issues.identifier,
             assigneeAgentId: issues.assigneeAgentId,
             blockedTransitionAt: issues.blockedTransitionAt,
+            unblockDescriptor: issues.unblockDescriptor,
             totalCount: sql<number>`count(*) over()::int`,
           })
           .from(issueRelations)
@@ -6186,6 +6429,7 @@ export function recoveryService(
           identifier: issues.identifier,
           assigneeAgentId: issues.assigneeAgentId,
           blockedTransitionAt: issues.blockedTransitionAt,
+          unblockDescriptor: issues.unblockDescriptor,
           totalCount: sql<number>`count(*) over()::int`,
         })
         .from(issues)
@@ -6259,6 +6503,24 @@ export function recoveryService(
         if (!agentId) continue;
 
         const readiness = readinessMap.get(candidate.id);
+        if (readiness && readiness.blockerIssueIds.length === 0) {
+          const { outcome } = await reconcileBlockedWithoutBlockers(candidate, agentId, opts);
+          if (outcome === "no_cycle") result.notReadySkipped += 1;
+          else if (outcome === "quiet") result.blockedWithoutBlockersQuiet += 1;
+          else if (outcome === "live_path") result.livePathSkipped += 1;
+          else if (outcome === "interaction") result.interactionSkipped += 1;
+          else if (outcome === "waits_elsewhere") result.blockedWithoutBlockersWaitSkipped += 1;
+          else if (outcome === "pause_hold") result.pauseHoldSkipped += 1;
+          else if (outcome === "already_woken" || outcome === "attention_already_posted") result.existingWakeSkipped += 1;
+          else if (outcome === "deferred") result.deferredOrFailed += 1;
+          else if (outcome === "enqueue_failed") { result.deferredOrFailed += 1; result.enqueueFailed += 1; }
+          else {
+            if (outcome === "woken") result.blockedWithoutBlockersWoken += 1;
+            else result.blockedWithoutBlockersAttentionPosted += 1;
+            result.issueIds.push(candidate.id);
+          }
+          continue;
+        }
         const resolvedBlockerIssueId = readiness?.blockerIssueIds[0] ?? null;
         if (
           !readiness ||

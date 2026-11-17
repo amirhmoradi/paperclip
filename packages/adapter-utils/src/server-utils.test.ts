@@ -3119,6 +3119,25 @@ describe("renderPaperclipWakePrompt", () => {
     expect(prompt).toMatch(/block this issue/i);
   });
 
+  it("asks the owner to record the wait or move an issue blocked with nothing to wait on", () => {
+    const payload = {
+      reason: "issue_blocked_without_blockers",
+      issue: { id: "issue-1", identifier: "ODI-2134", title: "Ship the guide", status: "blocked", priority: "medium" },
+      blockedWithoutBlockers: { blockedSince: "2026-11-14T09:00:00.000Z", quietThresholdHours: 24 },
+    };
+    expect(JSON.parse(stringifyPaperclipWakePayload(payload) ?? "{}")).toMatchObject({
+      blockedWithoutBlockers: { blockedSince: "2026-11-14T09:00:00.000Z", quietThresholdHours: 24 },
+    });
+    const prompt = renderPaperclipWakePrompt(payload);
+    expect(prompt).toContain("## Blocked with nothing to wait on");
+    expect(prompt).toContain("since 2026-11-14T09:00:00.000Z (over 24h)");
+    expect(prompt).toContain("first-class blocker");
+    expect(prompt).toContain("typed interaction or approval");
+    expect(prompt).toContain("Move the issue to todo");
+    expect(renderPaperclipWakePrompt({ ...payload, blockedWithoutBlockers: undefined }))
+      .not.toContain("Blocked with nothing to wait on");
+  });
+
   it("includes continuation and child issue summaries in structured wake context", () => {
     const payload = {
       reason: "issue_children_completed",

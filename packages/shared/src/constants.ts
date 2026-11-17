@@ -428,6 +428,12 @@ export type IssueRecoveryActionOwnerType = (typeof ISSUE_RECOVERY_ACTION_OWNER_T
  * that needs the board. Woken once per stall (one recovery action).
  */
 export const ISSUE_BLOCKER_STALLED_WAKE_REASON = "issue_blocker_stalled" as const;
+/**
+ * Wake reason for an agent whose issue has sat `blocked` past the quiet
+ * threshold with no first-class blocker, interaction or approval to wait on.
+ * Woken at most once per blocked cycle (`blockedTransitionAt`).
+ */
+export const ISSUE_BLOCKED_WITHOUT_BLOCKERS_WAKE_REASON = "issue_blocked_without_blockers" as const;
 export const ISSUE_BLOCKER_STALL_RELATIONS = ["child", "blocker"] as const;
 export type IssueBlockerStallRelation = (typeof ISSUE_BLOCKER_STALL_RELATIONS)[number];
 
