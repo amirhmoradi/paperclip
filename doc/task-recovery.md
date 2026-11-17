@@ -263,6 +263,49 @@ because old files need maintenance.
 waiting-for-Retry and unresolved-source counts for protected diagnostics.
 Adoption alone is not proof that files were recovered.
 
+### Infrastructure interruptions
+
+An infrastructure interruption is not a task failure that needs a person. A
+legacy ACPX run that loses its agent connection mid-turn (`acpx_turn_failed`,
+recorded with `conversationContinuation`) continues in the bounded
+`transient_failure` lane (`BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS`). A
+run ended by a deploy's graceful shutdown (`server_shutdown_interrupted`)
+continues in the `server_restart` lane, which never spends the failure budget
+and allows `SERVER_RESTART_RETRY_MAX_ATTEMPTS` continuations per
+`SERVER_RESTART_RETRY_WINDOW_MS`. While its lane has budget, the stranded-work
+sweep opens no `stranded_assigned_issue` recovery action for such a run.
+Several back-to-back events (two disconnects, then a run of restarts) still
+recover. `infra-interruption-retry-lane.test.ts` pins this behaviour; do not
+lower these caps.
+
+### Blocked issues with nothing to wait on
+
+The dependency backstop also covers a `blocked` issue that has no first-class
+blocker, so no blocker completion will ever wake it. Its assignee agent gets
+one `issue_blocked_without_blockers` wake when all of these hold:
+
+- the issue has an assignee agent and no `blocks` relation;
+- it has no pending interaction or approval, no open child, no open recovery
+  action, and no unblock request owned by someone other than the assignee;
+- it has no active run, queued wake or pause hold;
+- its `blockedTransitionAt` is older than
+  `BLOCKED_WITHOUT_BLOCKERS_QUIET_THRESHOLD_MS` (24 hours).
+
+The wake is keyed on `(issueId, blockedTransitionAt)`, so it fires at most once
+per blocked cycle. A refused wake (for example, wake-on-demand off) is tried
+again. The wake prompt asks the agent to do one of three things: add a
+first-class blocker, open a typed interaction or approval, or move the issue to
+`todo` or `done`. Before the threshold, the per-issue check asks to be checked
+again when the threshold passes.
+
+To stop a loop, if the same assignee agent blocks the issue again with nothing
+recorded after that wake, Paperclip does not wake it again. It posts one
+"Needs attention" system notice per blocked cycle on the issue
+(`issue.blocked_without_blockers_attention_needed`). If a person changes the
+issue's status after the wake, or the issue is reassigned, the count starts
+over. Both the wake (`issue.blocked_without_blockers_wake_emitted`) and the
+notice are written to the activity log.
+
 ## Local diagnostics and presentation
 
 Recovery and its durable failure evidence stay inside the stack. Exhausted
