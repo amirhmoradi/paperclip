@@ -179,6 +179,21 @@ const hoursAgo = (hours: number) => new Date(Date.now() - hours * 60 * 60_000);
     expect(attention[0]!.details).toMatchObject({ blockedTransitionAt: cycle.toISOString(), commentId: notices[0]!.id });
   });
 
+  // A routine creates a new issue each run, so its blocked run issue moved to
+  // todo "for the next run" is never picked up again (ODIAA-2886).
+  it("tells a routine run's issue to close as done or cancelled, not to move to todo", async () => {
+    const f = await fixture(72);
+    await db.update(issues).set({ originKind: "routine_execution" }).where(eq(issues.id, f.issue.id));
+    await f.sweep();
+    expect(f.calls[0]!.input.contextSnapshot.blockedWithoutBlockers).toMatchObject({ originKind: "routine_execution" });
+    await settleWakeAndReblock(f, 30);
+    expect(await f.sweep()).toMatchObject({ blockedWithoutBlockersAttentionPosted: 1 });
+    const [notice] = await db.select().from(issueComments).where(eq(issueComments.issueId, f.issue.id));
+    expect(notice!.body).toContain("mark it done or cancelled");
+    expect(notice!.body).toContain("Do not move it to todo to wait for the next routine run");
+    expect(notice!.body).not.toContain("move it to todo or done");
+  });
+
   it("wakes again when someone other than the assignee opened the new blocked cycle", async () => {
     const f = await fixture(72);
     await f.sweep();

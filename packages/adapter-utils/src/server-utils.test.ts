@@ -3138,6 +3138,21 @@ describe("renderPaperclipWakePrompt", () => {
       .not.toContain("Blocked with nothing to wait on");
   });
 
+  it("tells a routine run's blocked issue to close as done or cancelled instead of moving to todo", () => {
+    const payload = {
+      reason: "issue_blocked_without_blockers",
+      issue: { id: "issue-1", identifier: "ODI-2886", title: "Email Triage Run", status: "blocked", priority: "medium" },
+      blockedWithoutBlockers: {
+        blockedSince: "2026-11-14T09:00:00.000Z", quietThresholdHours: 24, originKind: "routine_execution",
+      },
+    };
+    const prompt = renderPaperclipWakePrompt(payload);
+    expect(prompt).toContain("## Blocked with nothing to wait on");
+    expect(prompt).toContain("Mark the issue done if the work is finished, or cancelled if it is not needed.");
+    expect(prompt).toContain("Do not move it to todo to wait for the next routine run");
+    expect(prompt).not.toContain("Move the issue to todo");
+  });
+
   it("includes continuation and child issue summaries in structured wake context", () => {
     const payload = {
       reason: "issue_children_completed",

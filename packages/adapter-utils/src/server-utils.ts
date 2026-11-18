@@ -728,6 +728,7 @@ type PaperclipWakeBlockerStall = {
 type PaperclipWakeBlockedWithoutBlockers = {
   blockedSince: string | null;
   quietThresholdHours: number | null;
+  originKind: string | null;
 };
 
 type PaperclipWakeBlockerSummary = {
@@ -1381,6 +1382,7 @@ function normalizePaperclipWakeBlockedWithoutBlockers(value: unknown): Paperclip
   return {
     blockedSince: asString(wake.blockedSince, "").trim() || null,
     quietThresholdHours: hours > 0 ? hours : null,
+    originKind: asString(wake.originKind, "").trim() || null,
   };
 }
 
@@ -3188,7 +3190,12 @@ function renderPaperclipWakePromptBody(
       "Choose one, then stop:",
       "- Add the issue it waits on as a first-class blocker (blockedByIssueIds).",
       "- Open a typed interaction or approval for the person whose answer it waits on.",
-      "- Move the issue to todo and continue, or to done if the work is finished.",
+      ...(blocked.originKind === "routine_execution"
+        ? [
+          "- Mark the issue done if the work is finished, or cancelled if it is not needed.",
+          "Do not move it to todo to wait for the next routine run: the routine creates a new issue each run.",
+        ]
+        : ["- Move the issue to todo and continue, or to done if the work is finished."]),
       "Do not re-block it without recording what it waits on: Paperclip will not wake you again for that and will ask the board instead.",
     );
   }

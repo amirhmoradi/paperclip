@@ -295,8 +295,12 @@ The wake is keyed on `(issueId, blockedTransitionAt)`, so it fires at most once
 per blocked cycle. A refused wake (for example, wake-on-demand off) is tried
 again. The wake prompt asks the agent to do one of three things: add a
 first-class blocker, open a typed interaction or approval, or move the issue to
-`todo` or `done`. Before the threshold, the per-issue check asks to be checked
-again when the threshold passes.
+`todo` or `done`. For a routine run's issue (`originKind = routine_execution`)
+the last option is to mark it `done` or `cancelled` instead: the routine
+creates a new issue each run, so moving this one to `todo` to wait for the next
+run strands it. The "Needs attention" notice below uses the same wording.
+Before the threshold, the per-issue check asks to be checked again when the
+threshold passes.
 
 To stop a loop, if the same assignee agent blocks the issue again with nothing
 recorded after that wake, Paperclip does not wake it again. It posts one

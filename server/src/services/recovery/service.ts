@@ -1,8 +1,8 @@
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import {
   BLOCKED_WITHOUT_BLOCKERS_ATTENTION_ACTION,
-  BLOCKED_WITHOUT_BLOCKERS_ATTENTION_BODY,
   BLOCKED_WITHOUT_BLOCKERS_QUIET_THRESHOLD_MS,
+  blockedWithoutBlockersAttentionBody,
   blockedWithoutBlockersWakeContext,
   blockedWithoutBlockersWakeKey,
 } from "./blocked-without-blockers.js";
@@ -6191,6 +6191,7 @@ export function recoveryService(
       companyId: string;
       blockedTransitionAt: Date | null;
       unblockDescriptor: IssueUnblockDescriptor | null;
+      originKind: string | null;
     },
     agentId: string,
     opts: ResolvedDependencyWakeBackstopOptions | undefined,
@@ -6250,12 +6251,14 @@ export function recoveryService(
         sql`(${activityLog.details} ? 'status' or (${activityLog.details}->'changes') ? 'status')`,
       )).limit(1);
       if (!personMoved) {
-        const posted = await postBlockedWithoutBlockersAttention(companyId, issueId, agentId, cycle, priorWake.id, opts);
+        const posted = await postBlockedWithoutBlockersAttention(
+          companyId, issueId, agentId, cycle, priorWake.id, candidate.originKind, opts,
+        );
         return { outcome: posted ? "attention_posted" as const : "attention_already_posted" as const };
       }
     }
 
-    const wakeContext = blockedWithoutBlockersWakeContext(cycle);
+    const wakeContext = blockedWithoutBlockersWakeContext(cycle, candidate.originKind);
     const source = opts?.source ?? "issue_graph_liveness.backstop";
     try {
       const wake = await deps.enqueueWakeup(agentId, {
@@ -6305,6 +6308,7 @@ export function recoveryService(
     agentId: string,
     cycle: Date,
     priorWakeId: string,
+    originKind: string | null,
     opts: ResolvedDependencyWakeBackstopOptions | undefined,
   ) {
     const publications: ActivityPublication[] = [];
@@ -6324,7 +6328,7 @@ export function recoveryService(
       if (already) return false;
       const comment = await issueService(tx as unknown as Db).addComment(
         issueId,
-        BLOCKED_WITHOUT_BLOCKERS_ATTENTION_BODY,
+        blockedWithoutBlockersAttentionBody(originKind),
         {},
         {
           authorType: "system",
@@ -6413,6 +6417,7 @@ export function recoveryService(
             assigneeAgentId: issues.assigneeAgentId,
             blockedTransitionAt: issues.blockedTransitionAt,
             unblockDescriptor: issues.unblockDescriptor,
+            originKind: issues.originKind,
             totalCount: sql<number>`count(*) over()::int`,
           })
           .from(issueRelations)
@@ -6430,6 +6435,7 @@ export function recoveryService(
           assigneeAgentId: issues.assigneeAgentId,
           blockedTransitionAt: issues.blockedTransitionAt,
           unblockDescriptor: issues.unblockDescriptor,
+          originKind: issues.originKind,
           totalCount: sql<number>`count(*) over()::int`,
         })
         .from(issues)
