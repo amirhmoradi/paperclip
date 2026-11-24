@@ -1,3 +1,4 @@
+import { isDashboardActivity } from "./responsibility-privacy.js";
 import { notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { beginRunPhase } from "./execution-preparation-timing.js";
@@ -201,34 +202,40 @@ export async function resolveResponsibleUserIdForActivity(db: Db, input: LogActi
 export function publishActivity(publication: ActivityPublication) {
   const finish = beginRunPhase("execution.realtime");
   try {
-  publishLiveEvent({
-    companyId: publication.companyId,
-    type: "activity.logged",
-    payload: publication.payload,
-  });
-  if (publication.pluginEvent) publishPluginDomainEvent(publication.pluginEvent);
-  // `activity.logged` is declared in PLUGIN_EVENT_TYPES as the catch-all for
-  // every activity, but until now it was only ever published through
-  // `publishLiveEvent` above (the UI's live feed, a separate channel from the
-  // plugin bus) — a plugin subscribed to it through `ctx.events.on` received
-  // nothing. Publish it here too, for every activity whose specific mapped
-  // event (if any) isn't already `activity.logged` itself.
-  if (publication.pluginEvent?.eventType !== "activity.logged") {
-    publishPluginDomainEvent({
-      eventId: randomUUID(),
-      eventType: "activity.logged",
-      occurredAt: new Date().toISOString(),
-      actorId: publication.payload.actorId as string | undefined,
-      actorType: publication.payload.actorType as PluginEvent["actorType"],
-      entityId: publication.payload.entityId as string | undefined,
-      entityType: publication.payload.entityType as string | undefined,
+    if (isDashboardActivity(publication.payload.entityType)) {
+      // The company bus carries only an invalidation. Each viewer fetches their own data.
+      publishLiveEvent({
+        companyId: publication.companyId,
+        type: "activity.logged",
+        payload: { action: "responsibility.dashboard_changed", entityType: "responsibility" },
+      });
+      return;
+    }
+    publishLiveEvent({
       companyId: publication.companyId,
+      type: "activity.logged",
       payload: publication.payload,
     });
-  }
-  } catch (error) {
-    finish(true);
-    throw error;
+    if (publication.pluginEvent) publishPluginDomainEvent(publication.pluginEvent);
+    // `activity.logged` is declared in PLUGIN_EVENT_TYPES as the catch-all for
+    // every activity, but until now it was only ever published through
+    // `publishLiveEvent` above (the UI's live feed, a separate channel from the
+    // plugin bus) — a plugin subscribed to it through `ctx.events.on` received
+    // nothing. Publish it here too, for every activity whose specific mapped
+    // event (if any) isn't already `activity.logged` itself.
+    if (publication.pluginEvent?.eventType !== "activity.logged") {
+      publishPluginDomainEvent({
+        eventId: randomUUID(),
+        eventType: "activity.logged",
+        occurredAt: new Date().toISOString(),
+        actorId: publication.payload.actorId as string | undefined,
+        actorType: publication.payload.actorType as PluginEvent["actorType"],
+        entityId: publication.payload.entityId as string | undefined,
+        entityType: publication.payload.entityType as string | undefined,
+        companyId: publication.companyId,
+        payload: publication.payload,
+      });
+    }
   } finally { finish(); }
 }
 

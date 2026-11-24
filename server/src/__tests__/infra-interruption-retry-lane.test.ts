@@ -94,7 +94,7 @@ describe("infrastructure interruption retry lanes", () => {
 
   it("continues ACP disconnects in the transient lane, then several back-to-back shutdowns in the server-restart lane", async () => {
     const f = await seed();
-    let predecessor = f.runId;
+    let predecessor: string = f.runId;
     // The two ACP disconnects of the observed chain spend the transient lane.
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       const retry = await sweep(f, predecessor);
