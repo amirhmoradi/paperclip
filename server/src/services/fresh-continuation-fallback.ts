@@ -31,6 +31,7 @@ import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isPersonOwnedFailureCode } from "./continuation-cause.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
+import { SAME_FAILURE_BACKOFF_REASON, readSameFailureBackoff, recordSameFailureBackoff } from "./recovery/same-failure-backoff.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, failureOwnsBlock, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
   liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey } from "./fresh-continuation-eligibility.js";
 
@@ -117,7 +118,8 @@ export type FreshContinuationResult =
   | { kind: "successor_exists" }
   | { kind: "dependency_wait" }
   | { kind: "person_owned"; reason: string }
-  | { kind: "backoff"; retryAt: Date }
+  | { kind: "backoff"; retryAt: Date; reason?: typeof SAME_FAILURE_BACKOFF_REASON;
+    sameFailure?: { errorCode: string; streak: number; delayMs: number; nextEligibleAt: string } }
   | { kind: "exact_recovery_pending"; reason: string; retryAt: Date; progressAt?: number; savedWorkSignature?: string }
   | { kind: "not_applicable"; reason: string };
 
@@ -556,6 +558,18 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (attempts.length >= FRESH_CONTINUATIONS_PER_HOUR) {
     return { kind: "backoff", retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) };
   }
+  // The same system failure repeating with no success in between spaces the
+  // next continuation out (15 min doubling to 2 h); the hourly cap above stays
+  // the outer bound.
+  // A person's Retry is not automatic and is never held back.
+  const sameFailure = personAsked ? null : await readSameFailureBackoff(tx, { companyId, issueId: issue.id, include: run });
+  if (sameFailure) {
+    await recordSameFailureBackoff(tx, { companyId, issueId: issue.id, agentId: run.agentId, sourceRunId: run.id,
+      lane: "fresh_continuation", backoff: sameFailure, now });
+    if (sameFailure.nextEligibleAt > now) return { kind: "backoff", retryAt: sameFailure.nextEligibleAt,
+      reason: SAME_FAILURE_BACKOFF_REASON, sameFailure: { errorCode: sameFailure.errorCode, streak: sameFailure.streak,
+        delayMs: sameFailure.delayMs, nextEligibleAt: sameFailure.nextEligibleAt.toISOString() } };
+  }
 
   // Saved user input (a message or a Retry the person pressed) continues the
   // task through normal admission once nothing blocks it; a second, automatic
@@ -776,7 +790,8 @@ export async function recordFreshContinuationCheck(db: Db, input: { companyId: s
   const checks = same && typeof prior.checks === "number" ? prior.checks + 1 : 1;
   const firstPendingAt = result.kind === "exact_recovery_pending"
     ? (same && typeof prior.firstPendingAt === "number" ? prior.firstPendingAt : now.getTime()) : null;
-  const marker = { kind: result.kind, reason: "reason" in result ? result.reason : null, checks, checkedAt: now.getTime(), nextCheckAt,
+  const marker = { kind: result.kind, reason: "reason" in result ? result.reason ?? null : null, checks, checkedAt: now.getTime(), nextCheckAt,
+    ...(result.kind === "backoff" && result.sameFailure ? { sameFailure: result.sameFailure } : {}),
     ...(firstPendingAt !== null ? { firstPendingAt,
       progressAt: result.kind === "exact_recovery_pending" ? result.progressAt ?? null : null,
       savedWorkSignature: result.kind === "exact_recovery_pending" ? result.savedWorkSignature ?? null : null } : {}) };

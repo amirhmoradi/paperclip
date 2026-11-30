@@ -71,6 +71,7 @@ import { parseObject } from "../../adapters/utils.js";
 import { logActivity } from "../activity-log.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import { transientRetryWithinTaskCap } from "../recovery/task-automatic-attempts.js";
+import { readSameFailureBackoff, recordSameFailureBackoff } from "../recovery/same-failure-backoff.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
 import {
   MAX_TURN_CONTINUATION_RETRY_REASON,
@@ -716,7 +717,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       }
     }
 
-    const schedule =
+    const notBeforeSchedule =
       transientRetryNotBefore &&
       transientRetryNotBefore.getTime() > baseSchedule.dueAt.getTime()
         ? {
@@ -728,6 +729,22 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             ),
           }
         : baseSchedule;
+    // Scheduler retries share the task's continuation ledger with fresh
+    // continuations, so the same-failure backoff spaces them out too.
+    const sameFailureIssueId = retryReason === BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON
+      ? readNonEmptyString(run.contextSnapshot?.issueId) : null;
+    const sameFailure = sameFailureIssueId
+      ? await readSameFailureBackoff(db, { companyId: run.companyId, issueId: sameFailureIssueId, include: run })
+      : null;
+    const sameFailureDelays = sameFailure !== null && sameFailure.nextEligibleAt.getTime() > notBeforeSchedule.dueAt.getTime();
+    const schedule = sameFailure && sameFailureDelays
+      ? { ...notBeforeSchedule, dueAt: sameFailure.nextEligibleAt,
+          delayMs: Math.max(0, sameFailure.nextEligibleAt.getTime() - now.getTime()) }
+      : notBeforeSchedule;
+    const sameFailurePayload = sameFailure && sameFailureDelays
+      ? { sameFailureBackoff: { reason: sameFailure.reason, errorCode: sameFailure.errorCode, streak: sameFailure.streak,
+          delayMs: sameFailure.delayMs, nextEligibleAt: sameFailure.nextEligibleAt.toISOString() } }
+      : {};
 
     const requiresIssueGate =
       interruptedPreparation || retryReason === "interrupted_preparation" ||
@@ -839,6 +856,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ...(transientRetryNotBefore
           ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() }
           : {}),
+        ...sameFailurePayload,
         ...(transientRecovery?.errorFamily === "provider_quota" &&
         transientRetryNotBefore
           ? {
@@ -929,6 +947,14 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               );
             if (!(await transientRetryWithinTaskCap(tx as unknown as Db, run.companyId, transientIssueId, now)))
               return { outcome: "task_cap_spent" };
+          }
+          if (sameFailure && sameFailureDelays && sameFailureIssueId) {
+            if (sameFailureIssueId !== issueId && sameFailureIssueId !== transientIssueId)
+              await tx.execute(
+                sql`select id from issues where company_id = ${run.companyId} and id = ${sameFailureIssueId} for update`,
+              );
+            await recordSameFailureBackoff(tx as unknown as Db, { companyId: run.companyId, issueId: sameFailureIssueId,
+              agentId: run.agentId, sourceRunId: run.id, lane: "transient_failure", backoff: sameFailure, now });
           }
         }
         if (retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON) {
@@ -1488,6 +1514,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ...(transientRetryNotBefore
           ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() }
           : {}),
+        ...sameFailurePayload,
         ...(transientRecovery?.errorFamily === "provider_quota" &&
         transientRetryNotBefore
           ? {

@@ -290,6 +290,51 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     expect(await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0 })).toMatchObject({ outcome: "scheduled" });
   });
 
+  it("spaces a transient retry out once the same system failure repeated 3 times with no success (ODIAA-3003)", async () => {
+    const runId = randomUUID(), companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+    const now = new Date("2026-04-20T12:00:00.000Z");
+    await seedRetryFixture({ runId, companyId, agentId, now, errorCode: "acpx_turn_failed", errorFamily: "transient_upstream" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Provider outage", status: "in_progress", assigneeAgentId: agentId });
+    await db.update(heartbeatRuns).set({ invocationSource: "automation", issueId,
+      contextSnapshot: { issueId, wakeReason: "issue_assigned" } }).where(eq(heartbeatRuns.id, runId));
+    for (const minutesAgo of [20, 10]) {
+      const finishedAt = new Date(now.getTime() - minutesAgo * 60_000);
+      await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", status: "failed",
+        errorCode: "acpx_turn_failed", issueId, contextSnapshot: { issueId }, startedAt: new Date(finishedAt.getTime() - 4 * 60_000),
+        finishedAt, createdAt: new Date(finishedAt.getTime() - 4 * 60_000) });
+    }
+    const scheduled = await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0 });
+    expect(scheduled).toMatchObject({ outcome: "scheduled" });
+    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId));
+    // Third failure in a row: 15 minutes instead of the 30-second lane delay.
+    expect(retry!.scheduledRetryAt?.toISOString()).toBe("2026-04-20T12:15:00.000Z");
+    expect(retry!.contextSnapshot).toMatchObject({ sameFailureBackoff: { reason: "same_failure_streak",
+      errorCode: "acpx_turn_failed", streak: 3, delayMs: 15 * 60_000, nextEligibleAt: "2026-04-20T12:15:00.000Z" } });
+    const logged = await db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId),
+      eq(activityLog.action, "issue.same_failure_backoff")));
+    expect(logged).toHaveLength(1);
+    expect(logged[0]!.details).toMatchObject({ lane: "transient_failure", streak: 3, nextEligibleAt: "2026-04-20T12:15:00.000Z" });
+  });
+
+  it("keeps the normal transient delay when a success broke the streak (ODIAA-3003)", async () => {
+    const runId = randomUUID(), companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+    const now = new Date("2026-04-20T12:00:00.000Z");
+    await seedRetryFixture({ runId, companyId, agentId, now, errorCode: "acpx_turn_failed", errorFamily: "transient_upstream" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Provider outage", status: "in_progress", assigneeAgentId: agentId });
+    await db.update(heartbeatRuns).set({ invocationSource: "automation", issueId,
+      contextSnapshot: { issueId, wakeReason: "issue_assigned" } }).where(eq(heartbeatRuns.id, runId));
+    for (const [minutesAgo, status] of [[30, "failed"], [20, "failed"], [10, "succeeded"]] as const) {
+      const finishedAt = new Date(now.getTime() - minutesAgo * 60_000);
+      await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", status,
+        errorCode: status === "failed" ? "acpx_turn_failed" : null, issueId, contextSnapshot: { issueId },
+        startedAt: new Date(finishedAt.getTime() - 4 * 60_000), finishedAt, createdAt: new Date(finishedAt.getTime() - 4 * 60_000) });
+    }
+    expect(await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0 })).toMatchObject({ outcome: "scheduled" });
+    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId));
+    expect(retry!.scheduledRetryAt!.getTime() - now.getTime()).toBeLessThan(2 * 60_000);
+    expect(retry!.contextSnapshot).not.toHaveProperty("sameFailureBackoff");
+  });
+
   it.each(["restore_unsafe_archive", "restore_lock_timeout"])("keeps the existing retry budget for %s", async (classification) => {
     const runId = randomUUID(), companyId = randomUUID(), agentId = randomUUID();
     const now = new Date("2026-04-20T12:00:00.000Z");

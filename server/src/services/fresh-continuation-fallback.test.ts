@@ -1282,8 +1282,96 @@ suite("fresh-continuation fallback", () => {
     return { run: run!, outcome };
   }
 
+  describe("same-failure backoff (ODIAA-3003)", () => {
+    /** Earlier automatic runs of the task, oldest first, each `[minutesAgo, status]`. */
+    async function priorRuns(issueId: string, history: Array<readonly [number, "failed" | "succeeded"]>) {
+      for (const [minutesAgo, status] of history) {
+        const finishedAt = new Date(Date.now() - minutesAgo * 60_000);
+        await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId, status,
+          errorCode: status === "failed" ? "acpx_turn_failed" : null, contextSnapshot: { issueId },
+          startedAt: new Date(finishedAt.getTime() - 4 * 60_000), finishedAt, createdAt: new Date(finishedAt.getTime() - 4 * 60_000) });
+      }
+    }
+    async function failingTask(history: Array<readonly [number, "failed" | "succeeded"]>) {
+      const f = await unfinishedRun({ runtime: "native", errorCode: "acpx_turn_failed" });
+      await db.update(heartbeatRuns).set({ invocationSource: "automation" }).where(eq(heartbeatRuns.id, f.runId));
+      await priorRuns(f.issueId, history);
+      return f;
+    }
+    const sourceFinishedAt = async (runId: string) =>
+      (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.finishedAt!;
+    const activity = (issueId: string, action: string) => db.select().from(activityLog).where(and(
+      eq(activityLog.entityId, issueId), eq(activityLog.action, action)));
+
+    it("waits 15 minutes after the third same-code failure and records why on the hold and in the activity log", async () => {
+      const f = await failingTask([[30, "failed"], [20, "failed"]]);
+      const result = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+      const eligibleAt = (await sourceFinishedAt(f.runId)).getTime() + 15 * 60_000;
+      expect(result).toMatchObject({ kind: "backoff", reason: "same_failure_streak",
+        sameFailure: { errorCode: "acpx_turn_failed", streak: 3, delayMs: 15 * 60_000 } });
+      expect((result as { retryAt: Date }).retryAt.getTime()).toBe(eligibleAt);
+      await recordFreshContinuationCheck(db, { companyId, actionId: f.actionId! }, result);
+      expect((await holdRow(f.actionId!)).evidence.freshContinuationCheck).toMatchObject({ kind: "backoff",
+        reason: "same_failure_streak", nextCheckAt: eligibleAt, sameFailure: { streak: 3 } });
+      const logged = await activity(f.issueId, "issue.same_failure_backoff");
+      expect(logged).toHaveLength(1);
+      expect(logged[0]!.details).toMatchObject({ lane: "fresh_continuation", streak: 3,
+        nextEligibleAt: new Date(eligibleAt).toISOString() });
+      // Rechecks before the time do not log again.
+      await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+      expect(await activity(f.issueId, "issue.same_failure_backoff")).toHaveLength(1);
+    }, 60_000);
+
+    it("does not hold back a person's Retry", async () => {
+      const f = await failingTask([[30, "failed"], [20, "failed"]]);
+      // A Retry the person pressed reached dispatch and was refused there.
+      await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: f.issueId, status: "cancelled", startedAt: null,
+        errorCode: "execution_reconciliation_required", invocationSource: "on_demand", contextSnapshot: { issueId: f.issueId } });
+      await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", reason: "task_retry",
+        status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
+        payload: { issueId: f.issueId, taskRetry: true } });
+      const result = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+      expect(result).toMatchObject({ kind: "continued" });
+    }, 60_000);
+
+    it("resets on a successful run", async () => {
+      const f = await failingTask([[40, "failed"], [30, "failed"], [20, "succeeded"], [10, "failed"]]);
+      expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))
+        .toMatchObject({ kind: "continued" });
+      expect(await activity(f.issueId, "issue.same_failure_backoff")).toHaveLength(0);
+    }, 60_000);
+
+    it("posts the 12-hour notice exactly once per streak, without blocking the task", async () => {
+      // 13 h of the same failure, the last one at the 2 h cap.
+      const f = await failingTask([[13 * 60, "failed"], [12 * 60, "failed"], [10 * 60, "failed"], [8 * 60, "failed"],
+        [6 * 60, "failed"], [4 * 60, "failed"], [60, "failed"]]);
+      const first = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+      expect(first).toMatchObject({ kind: "backoff", sameFailure: { streak: 8, delayMs: 2 * 60 * 60_000 } });
+      await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+      const notices = await activity(f.issueId, "issue.same_failure_notice");
+      expect(notices).toHaveLength(1);
+      const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId));
+      expect(comments).toHaveLength(1);
+      expect(comments[0]).toMatchObject({ authorType: "system", presentation: { kind: "system_notice", tone: "info" } });
+      expect(comments[0]!.body).toMatch(/acpx_turn_failed.*informational only/s);
+      // Informational: the task keeps its status, and the schedule is unchanged.
+      expect(await issue(f.issueId)).toMatchObject({ status: "blocked" });
+      expect(await getExecutionBlocker(db, companyId, f.issueId)).not.toMatchObject({ kind: "board_escalation" });
+
+      // A success ends the streak; a new 12-hour streak gets its own notice.
+      await db.update(activityLog).set({ createdAt: new Date(Date.now() - 30 * 60 * 60_000) })
+        .where(eq(activityLog.action, "issue.same_failure_notice"));
+      await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 29 * 60 * 60_000) })
+        .where(and(eq(heartbeatRuns.issueId, f.issueId), sql`${heartbeatRuns.id} <> ${f.runId}`));
+      await priorRuns(f.issueId, [[28 * 60, "succeeded"], [14 * 60, "failed"], [13 * 60, "failed"], [8 * 60, "failed"],
+        [4 * 60, "failed"]]);
+      await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+      expect(await activity(f.issueId, "issue.same_failure_notice")).toHaveLength(2);
+    }, 60_000);
+  });
+
   const holdRow = async (id: string) => (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, id)))[0]!;
-  const makeDue = (id: string) => db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
+  const makeDue =(id: string) => db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
     '{freshContinuationCheck,nextCheckAt}', to_jsonb(${Date.now() - 1_000}::bigint))` }).where(eq(issueRecoveryActions.id, id));
 
   it("continues a task held by an older run's saved-work hold in a new isolated workspace, after it refused a run at dispatch", async () => {
