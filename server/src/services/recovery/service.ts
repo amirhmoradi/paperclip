@@ -3347,6 +3347,18 @@ export function recoveryService(
     };
   }
 
+  async function resolveLegacyEpisodeAction(
+    issue: RecoveryIssue,
+    fingerprint: string,
+    reason: string,
+  ) {
+    const active = await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id);
+    if (!active || active.kind !== "deliberate_wait_without_target"
+      || active.ownerType !== "agent" || active.fingerprint !== fingerprint) return false;
+    await resolveDispositionRepairActionAsCovered(issue, reason);
+    return true;
+  }
+
   async function resolveDispositionRepairActionAsCovered(
     issue: RecoveryIssue,
     reason: string,
@@ -4183,8 +4195,18 @@ export function recoveryService(
     if (episode) {
       if (!latestRun) return "skipped";
       const decision = await decidePersistedLegacyContinuation(current, latestRun.id, state, episode);
-      if (decision.kind === "skip") return "skipped";
-      state.fingerprint = legacyDispositionFingerprint(current.companyId, current.id, latestRun.agentId, episode.id);
+      const episodeFingerprint = legacyDispositionFingerprint(current.companyId, current.id, latestRun.agentId, episode.id);
+      if (decision.kind === "skip") {
+        // The episode is over once its owner recorded a disposition or the task
+        // changed hands. Settle this episode's own action; otherwise it stays
+        // active forever, since no later pass can schedule or escalate it.
+        const settledNote = decision.reason === "recorded_disposition"
+          ? `disposition_recorded:${current.status}`
+          : decision.reason === "owner_changed" ? "legacy_episode_owner_changed" : null;
+        if (settledNote && await resolveLegacyEpisodeAction(current, episodeFingerprint, settledNote)) return "covered";
+        return "skipped";
+      }
+      state.fingerprint = episodeFingerprint;
     }
     if (state.hasActiveExecutionPath) return "skipped";
     if (state.hasDurableWaitingPath) {

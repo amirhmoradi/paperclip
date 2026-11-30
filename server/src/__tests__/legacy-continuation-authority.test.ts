@@ -344,6 +344,36 @@ describe("legacy continuation persisted authority", () => {
     expect(await f.createRecovery().reconcileLegacyContinuation(f.runId)).toBe("skipped");
     expect(await f.runs()).toHaveLength(1);
   });
+  // ODIAA-3002: a repair whose owner then recorded a disposition stayed active forever.
+  it.each([
+    { name: "blocked without blockers", status: "blocked", note: "disposition_recorded:blocked" },
+    { name: "in_review", status: "in_review", note: "disposition_recorded:in_review" },
+    { name: "reassigned", status: "in_progress", reassign: true, note: "legacy_episode_owner_changed" },
+  ])("the active-action sweep settles a repair episode once its owner recorded a disposition: $name", async ({ status, reassign, note }) => {
+    const f = await fixture();
+    await f.createRecovery().reconcileLegacyContinuation(f.runId);
+    const repair = (await f.runs()).find(r => r.id !== f.runId)!;
+    await f.finish(repair);
+    await db.update(issues).set({ status, ...(reassign ? { assigneeAgentId: null } : {}) }).where(eq(issues.id, f.issueId));
+    expect((await f.actions())[0]).toMatchObject({ status: "active", kind: "deliberate_wait_without_target", attemptCount: 1 });
+    const swept = await f.createRecovery().reconcileActiveRecoveryActions({ companyId: f.companyId });
+    expect(swept).toMatchObject({ requeued: 0, escalated: 0 });
+    expect((await f.actions())[0]).toMatchObject({ status: "resolved", outcome: "restored", resolutionNote: note });
+    expect(await f.runs()).toHaveLength(2);
+    // A later pass has nothing left to settle and schedules nothing.
+    await f.createRecovery().reconcileActiveRecoveryActions({ companyId: f.companyId });
+    expect(await f.runs()).toHaveLength(2);
+  });
+  it("the active-action sweep leaves a repair episode active behind a transient gate", async () => {
+    const f = await fixture();
+    await f.createRecovery().reconcileLegacyContinuation(f.runId);
+    const repair = (await f.runs()).find(r => r.id !== f.runId)!;
+    await f.finish(repair);
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
+    await f.createRecovery().reconcileActiveRecoveryActions({ companyId: f.companyId });
+    expect((await f.actions())[0]).toMatchObject({ status: "active", attemptCount: 1 });
+    expect(await f.runs()).toHaveLength(2);
+  });
   it("the delayed sweep ignores old diagnostic labels and uses the same repair path", async () => {
     const f = await fixture();
     await f.createRecovery().reconcileStrandedAssignedIssues({ companyId: f.companyId });
