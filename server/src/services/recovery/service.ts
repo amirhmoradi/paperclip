@@ -3355,27 +3355,33 @@ export function recoveryService(
     const active = await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id);
     if (!active || active.kind !== "deliberate_wait_without_target"
       || active.ownerType !== "agent" || active.fingerprint !== fingerprint) return false;
-    await resolveDispositionRepairActionAsCovered(issue, reason);
-    return true;
+    // Resolve exactly the matched row: the id and fingerprint are re-checked in
+    // the update, so an action that replaced it meanwhile is left alone.
+    return resolveDispositionRepairActionAsCovered(issue, reason, { id: active.id, fingerprint });
   }
 
   async function resolveDispositionRepairActionAsCovered(
     issue: RecoveryIssue,
     reason: string,
+    matched?: { id: string; fingerprint: string },
   ) {
-    const active = await recoveryActionsSvc.getActiveForIssue(
-      issue.companyId,
-      issue.id,
-    );
-    if (!active || active.kind !== "deliberate_wait_without_target") return;
-    await recoveryActionsSvc.resolveActiveForIssue({
+    let active: { id: string } | null = matched ?? null;
+    if (!active) {
+      const current = await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id);
+      if (!current || current.kind !== "deliberate_wait_without_target") return false;
+      active = current;
+    }
+    const resolved = await recoveryActionsSvc.resolveActiveForIssue({
       companyId: issue.companyId,
       sourceIssueId: issue.id,
       actionId: active.id,
+      kind: "deliberate_wait_without_target",
+      ...(matched ? { fingerprint: matched.fingerprint } : {}),
       status: "resolved",
       outcome: "restored",
       resolutionNote: reason,
     });
+    if (!resolved) return false;
     await logActivity(db, {
       companyId: issue.companyId,
       actorType: "system",
@@ -3391,6 +3397,7 @@ export function recoveryService(
         reason,
       },
     });
+    return true;
   }
 
   async function ensureDispositionRepairAction(input: {
