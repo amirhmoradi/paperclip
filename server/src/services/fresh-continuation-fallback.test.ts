@@ -1358,9 +1358,14 @@ suite("fresh-continuation fallback", () => {
       expect(await issue(f.issueId)).toMatchObject({ status: "blocked" });
       expect(await getExecutionBlocker(db, companyId, f.issueId)).not.toMatchObject({ kind: "board_escalation" });
 
-      // A success ends the streak; a new 12-hour streak gets its own notice.
+      // A notice older than the visible streak start (a streak longer than the
+      // scan limit) still counts while no run has succeeded since it.
       await db.update(activityLog).set({ createdAt: new Date(Date.now() - 30 * 60 * 60_000) })
         .where(eq(activityLog.action, "issue.same_failure_notice"));
+      await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+      expect(await activity(f.issueId, "issue.same_failure_notice")).toHaveLength(1);
+
+      // A success ends the streak; a new 12-hour streak gets its own notice.
       await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 29 * 60 * 60_000) })
         .where(and(eq(heartbeatRuns.issueId, f.issueId), sql`${heartbeatRuns.id} <> ${f.runId}`));
       await priorRuns(f.issueId, [[28 * 60, "succeeded"], [14 * 60, "failed"], [13 * 60, "failed"], [8 * 60, "failed"],

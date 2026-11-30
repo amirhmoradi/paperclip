@@ -160,12 +160,20 @@ async function maybePostSameFailureNotice(tx: Db, input: { companyId: string; is
   sourceRunId: string; backoff: SameFailureBackoff; now: Date }) {
   const { companyId, issueId, backoff, now } = input;
   if (now.getTime() - backoff.firstFailedAt.getTime() < SAME_FAILURE_NOTICE_AFTER_MS) return;
-  // One per streak: none since the streak's first failure. A success ends a
-  // streak, so a later streak starts after it and gets its own notice.
-  const [sent] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, companyId),
-    eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId), eq(activityLog.action, SAME_FAILURE_NOTICE_ACTION),
-    gt(activityLog.createdAt, new Date(backoff.firstFailedAt.getTime() - 1)))).limit(1);
-  if (sent) return;
+  // One per streak: skip while no run has succeeded since the last notice. A
+  // success ends a streak, so a later streak gets its own notice. This does not
+  // rely on `firstFailedAt`, which STREAK_SCAN_LIMIT can move forward on a very
+  // long streak.
+  const [lastNotice] = await tx.select({ createdAt: activityLog.createdAt }).from(activityLog)
+    .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),
+      eq(activityLog.action, SAME_FAILURE_NOTICE_ACTION)))
+    .orderBy(desc(activityLog.createdAt)).limit(1);
+  if (lastNotice) {
+    const [succeededSince] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(issueRunsWhere(companyId, issueId), eq(heartbeatRuns.status, "succeeded"),
+        gt(heartbeatRuns.finishedAt, lastNotice.createdAt))).limit(1);
+    if (!succeededSince) return;
+  }
   const hours = Math.floor((now.getTime() - backoff.firstFailedAt.getTime()) / (60 * 60_000));
   const body = `Automatic runs of this task have failed with \`${backoff.errorCode}\` for ${hours} hours with no successful run `
     + `(${backoff.streak} failures in a row). This is a system failure, usually the AI provider, and nothing on the task needs `
