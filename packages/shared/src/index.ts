@@ -10,7 +10,7 @@ export * from "./responsibility-dashboard.js";
 export * from "./responsibility-metrics.js";
 export * from "./responsibility-runs.js";
 export * from "./responsibility-status-reports.js";
-export { composioAppSetupSchema, composioAppsRefreshSchema, composioAppsSyncSchema, composioAppAccountSchema, type ComposioAppSetupInput, type ComposioAppSetupResult, type ComposioAppAccountInput, type ComposioAppAccount, type ComposioAppSnapshot, type ComposioAppSyncState, type ComposioAppsResponse } from "./composio-app-setup.js";
+export { COMPOSIO_SIGN_IN_LINK_MISSING, composioAppSetupSchema, composioAppsRefreshSchema, composioAppsSyncSchema, composioAppAccountSchema, type ComposioAppSetupInput, type ComposioAppSetupResult, type ComposioAppAccountInput, type ComposioAppAccount, type ComposioAppSnapshot, type ComposioAppSyncState, type ComposioAppsResponse } from "./composio-app-setup.js";
 export { agentAdapterTypeSchema, optionalAgentAdapterTypeSchema } from "./adapter-type.js";
 export {
   RUNNER_GOAL_MAX_OBJECTIVE_CHARS,
@@ -201,6 +201,8 @@ export type {
   AttentionTaskIndex,
   AttentionFeedView,
   AttentionItem,
+  AttentionProviderLimit,
+  AttentionRunHistoryEntry,
   AttentionItemDetail,
   AttentionItemDismissal,
   AttentionFeedQuery,
@@ -238,7 +240,7 @@ export {
   DECISION_HISTORY_OUTCOME_FILTERS,
   DECISION_HISTORY_SCOPES,
 } from "./types/attention.js";
-export { questionSetToAskUserQuestionsPayload } from "./question-set.js";
+export { onboardingWelcomeQuestionPayload, questionSetToAskUserQuestionsPayload } from "./question-set.js";
 export type {
   DecisionQueue,
   DecisionQueueItem,
@@ -330,6 +332,7 @@ export {
   connectionMethodRequiresConfiguration,
   connectionMethodSupportsCatalogSetup,
   connectionMethodSupportsAutomaticOAuth,
+  connectionMethodUsesManagedConnector,
   credentialConfigPath,
   connectionCredentialConfigPath,
   getAppDefinitionForUrl,
@@ -337,6 +340,7 @@ export {
   getAvailableConnectionMethod,
   getAvailableConnectionMethods,
   getConnectableAppDefinition,
+  getManagedConnectorFallbackMethod,
   getRecommendedConnectionMethod,
   isConnectableAppSlug,
   isAppStoreVisibleSlug,
@@ -353,7 +357,13 @@ export {
   pluginAppSlug,
   reviewedToolRisk,
 } from "./plugin-apps.js";
-export { isConnectorFeatureEnabled, nativeConnectorRequiresCustomerOAuthApp } from "./connector-availability.js";
+export {
+  isConnectorFeatureEnabled,
+  nativeConnectorRequiresCustomerOAuthApp,
+  nativeConnectorYieldsToAggregators,
+  type NativeConnectorYieldOptions,
+  type NativeConnectorYieldOverride,
+} from "./connector-availability.js";
 export { getAppDefinitionForApplicationKey } from "./connector-identity.js";
 export {
   connectionSetupStateForApp,
@@ -367,6 +377,8 @@ export * from "./google-workspace-connectors.js";
 export * from "./google-sign-in-deployment.js";
 export * from "./github-connectors.js";
 export * from "./asana-connectors.js";
+export * from "./buffer-connectors.js";
+export * from "./linkedin-connectors.js";
 export {
   BLOCKED_MCP_PROVIDERS,
   SELF_SERVE_MCP_CANDIDATES,
@@ -442,6 +454,7 @@ export {
   INBOX_MINE_ISSUE_STATUS_FILTER,
   ISSUE_PRIORITIES,
   ISSUE_REVIEW_POLICIES,
+  ISSUE_SCOPES,
   ISSUE_WORK_MODES,
   ISSUE_HARNESS_KINDS,
   MAX_ISSUE_REQUEST_DEPTH,
@@ -473,6 +486,7 @@ export {
   RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
   ONBOARDING_CHAT_ORIGIN_KIND,
+  ONBOARDING_WELCOME_CHOICE_KEY_PREFIX,
   ISSUE_WATCHDOG_DISCOVERY_KINDS,
   ISSUE_SURFACE_VISIBILITIES,
   ISSUE_RECOVERY_ACTION_KINDS,
@@ -494,6 +508,7 @@ export {
   isSystemIssueDocumentKey,
   ISSUE_REFERENCE_SOURCE_KINDS,
   DOCUMENT_ANNOTATION_THREAD_STATUSES,
+  DOCUMENT_ANNOTATION_COMMENT_REACTIONS,
   DOCUMENT_ANNOTATION_ANCHOR_STATES,
   DOCUMENT_ANNOTATION_ANCHOR_CONFIDENCES,
   EXTERNAL_OBJECT_STATUS_CATEGORIES,
@@ -575,6 +590,7 @@ export {
   HEARTBEAT_INVOCATION_SOURCES,
   HEARTBEAT_RUN_STATUSES,
   RUN_LIVENESS_STATES,
+  RUN_STARTUP_STAGES,
   WAKEUP_TRIGGER_DETAILS,
   WAKEUP_REQUEST_STATUSES,
   LIVE_EVENT_TYPES,
@@ -667,6 +683,7 @@ export {
   type IssueDisplayStatus,
   type IssuePriority,
   type IssueReviewPolicy,
+  type IssueScope,
   type IssueWorkMode,
   type IssueHarnessKind,
   type SummarySlotScopeKind,
@@ -704,6 +721,7 @@ export {
   type SystemIssueDocumentKey,
   type IssueReferenceSourceKind,
   type DocumentAnnotationThreadStatus,
+  type DocumentAnnotationCommentReactionName,
   type DocumentAnnotationAnchorState,
   type DocumentAnnotationAnchorConfidence,
   type ExternalObjectStatusCategory,
@@ -777,6 +795,7 @@ export {
   type WakeupTriggerDetail,
   type WakeupRequestStatus,
   type LiveEventType,
+  type RunStartupStage,
   type PrincipalType,
   type MembershipStatus,
   type CompanyMembershipRole,
@@ -1158,6 +1177,8 @@ export type {
   DocumentAnnotationAnchorSelector,
   DocumentAnnotationAnchorSnapshot,
   DocumentAnnotationComment,
+  DocumentAnnotationCommentReactionActor,
+  DocumentAnnotationCommentReactionSummary,
   DocumentAnnotationTextPositionSelector,
   DocumentAnnotationTextQuoteSelector,
   DocumentAnnotationThread,
@@ -1423,6 +1444,7 @@ export type {
   HeartbeatRun,
   HeartbeatRunEvent,
   HeartbeatRunStatusPhase,
+  HeartbeatRunStartupStageEvent,
   ProviderTraceDebugRequest,
   ProviderTraceDirection,
   ProviderTraceDisposition,
@@ -1565,6 +1587,8 @@ export type {
   MachineSignInStatus,
   AwsConnectionSetup,
   MachineSignInSetupResult,
+  GenericMcpProbeAuthKind,
+  GenericMcpProbeResult,
   ToolAppMetadataPreflightAttempt,
   ToolAppMetadataPreflightResult,
   ToolOAuthClientRegistrationSource,
@@ -1647,12 +1671,14 @@ export type {
   ToolConnectionRemovalResult,
   ToolConnectionRemovalSummary,
   ManagedGoogleAccessRemoval,
+  AiSignInRemoval,
   ManagedGoogleRevocationOutcome,
   ConnectionGrantRevocationResult,
   ToolConnectionStoredContent,
   ToolConnectionStoredContentCounts,
   ToolConnectionContentDeletion,
   ToolConnectionContentDeletionCounts,
+  ToolConnectionContentDeletionReason,
   ToolConnectionContentDeletionStatus,
   ConnectionAudienceMember,
   ConnectionGrant,
@@ -1895,6 +1921,17 @@ export {
   type UpsertSidebarOrderPreference,
 } from "./validators/sidebar-preferences.js";
 export {
+  importRecentTasksSchema,
+  recordRecentTaskSchema,
+  type ImportRecentTasks,
+  type RecordRecentTask,
+} from "./validators/recent-tasks.js";
+export {
+  RECENT_TASKS_MAX_ENTRIES,
+  type RecentTaskList,
+  type RecentTaskRecord,
+} from "./types/recent-tasks.js";
+export {
   resourceMembershipStateSchema,
   updateDocumentResourceMembershipSchema,
   updateResourceMembershipSchema,
@@ -2110,6 +2147,7 @@ export {
   type UpdateProjectWorkspace,
   projectExecutionWorkspacePolicySchema,
   createDocumentAnnotationCommentSchema,
+  documentAnnotationCommentReactionSchema,
   createDocumentAnnotationThreadSchema,
   documentAnnotationAnchorConfidenceSchema,
   documentAnnotationAnchorSelectorSchema,
@@ -2135,6 +2173,7 @@ export {
   COMPANY_SEARCH_MAX_TOKENS,
   type CompanySearchExtractQuery,
   type CompanySearchQuery,
+  MAX_ISSUE_KV_LABELS,
   createIssueSchema,
   issueSummariesQuerySchema,
   issueChatBootstrapQuerySchema,
@@ -2152,6 +2191,7 @@ export {
   issueBlockedInboxSeveritySchema,
   issueBlockedInboxStateSchema,
   updateIssueSchema,
+  updateIssueRequestSchema,
   stalledReviewDecisionSchema,
   issueExecutionPolicySchema,
   requiredQualityReviewSchema,
@@ -2176,6 +2216,7 @@ export {
   issueCommentMetadataSectionSchema,
   issueCommentMetadataSchema,
   addIssueCommentSchema,
+  addIssueSwarmCommentSchema,
   sendChatMessageSchema,
   markIssueReadSchema,
   issueThreadInteractionStatusSchema,
@@ -2363,6 +2404,11 @@ export {
   attentionTransferSchema,
   type AttentionClose,
   type AttentionTransfer,
+  ENV_VAR_NAME_RE,
+  secretRuntimeBindingPath,
+  looksLikeCredentialToken,
+  SECRET_SHAPED_ENV_NAME_ERROR,
+  SECRET_SHAPED_ACCESS_ALIAS_ERROR,
   envBindingPlainSchema,
   envBindingSecretRefSchema,
   envBindingUserSecretRefSchema,
@@ -2439,6 +2485,8 @@ export {
   connectionTokenSubjectSchema,
   startConnectionAuthorizationSchema,
   createConnectionGrantDelegationSchema,
+  replaceDedicatedAccountAgentsSchema,
+  DEDICATED_ACCOUNT_SHARE_LIMIT,
   replaceConnectionGrantMembersSchema,
   toolConnectionTestCallSchema,
   toolPolicyTestRequestSchema,
@@ -2446,6 +2494,8 @@ export {
   createToolTrustRuleFromActionRequestSchema,
   revokeToolTrustRuleSchema,
   connectToolAppSchema,
+  probeGenericMcpSchema,
+  type ProbeGenericMcp,
   GENERIC_MCP_AUTH_MODES,
   genericMcpAuthModeSchema,
   genericMcpOAuthClientSchema,
@@ -2531,6 +2581,7 @@ export {
   type UpdateToolMcpGateway,
   type ConnectionTokenRequestInput,
   type CreateConnectionGrantDelegation,
+  type ReplaceDedicatedAccountAgents,
   type ReplaceConnectionGrantMembersInput,
   type ImportMcpJson,
   type ToolPolicyTestRequestInput,
@@ -2836,6 +2887,10 @@ export {
   adapterSupportsRemoteManagedEnvironments,
   getEnvironmentCapabilities,
   environmentSupportsLoginPty,
+  environmentLoginRequiresAgent,
+  preferredLoginEnvironmentId,
+  pluginLoginChoices,
+  type PluginLoginTarget,
   getAdapterEnvironmentSupport,
   isEnvironmentDriverSupportedForAdapter,
   isSandboxProviderSupportedForAdapter,
@@ -2843,6 +2898,14 @@ export {
   supportedEnvironmentDriversForAdapter,
   supportedSandboxProvidersForAdapter,
 } from "./environment-support.js";
+
+export {
+  ADAPTER_LOGIN_CREDENTIAL_SOURCE,
+  adapterLoginCommandKey,
+  adapterLoginTypes,
+  isAdapterLoginCommandKey,
+} from "./adapter-login.js";
+export type { AdapterLoginCommandKey } from "./adapter-login.js";
 
 export type {
   AdapterEnvironmentSupport,
@@ -3032,6 +3095,7 @@ export { configureRailwaySshSchema, type ConfigureRailwaySsh, type RailwaySshSet
 export * from "./announcements.js";
 
 export { REMOTE_MCP_CONNECTOR_METHODS, isRemoteMcpConnectorId, isRemoteMcpConnectorMethod, type RemoteMcpConnectorId } from "./remote-mcp-connectors.js";
+export { isCatalogEntryBlocked, isCatalogEntryOffered, isCatalogEntryRemovedByProvider } from "./tool-catalog-availability.js";
 
 export { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "./retired-composio.js";
 
@@ -3069,7 +3133,17 @@ export { isAppAggregator, aggregatorManagementUrl, aggregatorAppsSyncSchema, agg
 
 export * from "./connection-instructions.js";
 export * from "./customer-success.js";
-export type { GitHubAppOwner, GitHubAppRegistrationInput, GitHubAppCloudState, GitHubAppWizardState } from "./types/github-app-setup.js";
+export {
+  safeGitHubAppInstallUrl,
+  safeGitHubAppUrl,
+  safeGitHubInstallationManagementUrl,
+  type GitHubAppOwner,
+  type GitHubAppRegistrationInput,
+  type GitHubAppCloudState,
+  type GitHubAppWizardState,
+  type GitHubVerificationCheck,
+  type GitHubVerificationCheckCode,
+} from "./types/github-app-setup.js";
 export * from "./decision-models.js";
 export { updatePrimaryAgentSchema, type UpdatePrimaryAgent, type PrimaryAgentPreference } from "./primary-agent.js";
 
@@ -3114,7 +3188,13 @@ export * from "./muse-protocol.js";
 export * from "./muse-invitations.js";
 export * from "./fast-response.js";
 
-export { HUMAN_TASK_ORIGIN_KINDS, isAgentCreatedIssue, type IssueCreationSourceFields } from "./issue-creation-source.js";
+export {
+  HUMAN_TASK_ORIGIN_KINDS,
+  isAgentCreatedIssue,
+  deriveDefaultIssueScope,
+  type IssueCreationSourceFields,
+  type DeriveIssueScopeInput,
+} from "./issue-creation-source.js";
 
 export * from "./grok-bot.js";
 export * from "./agent-observability.js";
@@ -3141,6 +3221,7 @@ export { readBoardBootstrap } from "./board-bootstrap.js";
 export * from "./provider-rate-limits.js";
 export * from "./agent-interaction-permissions.js";
 export * from "./run-failure-cause.js";
+export * from "./run-diagnostics.js";
 export {
   TASK_IDENTITY_CHANGED_FIELD,
   issueActivityChangesTaskIdentity,
@@ -3151,4 +3232,8 @@ export * from "./tool-call-progress.js";
 export * from "./mcp-skills.js";
 export type { TailscaleConnection, TailscaleDeviceLogin } from "./types/tailscale.js";
 export * from "./agent-setup-progress.js";
-export { parseLeadingUserCommand, type LeadingUserCommand } from "./leading-user-command.js";
+export { antigravitySwarmAvailable, antigravitySwarmWorkModeAllows, isAntigravityAgent, parseLeadingUserCommand, SWARM_REQUEST_MAX_CHARS, type LeadingUserCommand } from "./leading-user-command.js";
+export * from "./cloud-inference.js";
+export * from "./onboarding-telemetry.js";
+export * from "./upstream-failure-codes.js";
+export * from "./headless/index.js";

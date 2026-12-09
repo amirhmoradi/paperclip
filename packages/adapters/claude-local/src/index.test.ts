@@ -1,18 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { claudeLocalReasoningEffortsForModel, DEFAULT_CLAUDE_LOCAL_MODEL, models, resolveClaudeModel } from "./index.js";
 import { claudeCodeVersionForAgentSdk, minimumClaudeCliVersionForModel } from "./server/cli-capabilities.js";
-import { sortClaudeModels } from "./server/model-order.js";
 
 describe("Claude model defaults", () => {
-  it("declares Haiku 5.5 as the current Haiku release, ahead of Haiku 4.5", () => {
-    const ids = models.map((model) => model.id);
-    expect(ids).toContain("claude-haiku-5-5");
-    expect(ids.indexOf("claude-haiku-5-5")).toBeLessThan(ids.indexOf("claude-haiku-4-5"));
-    // The declared order already matches the picker order, so sorting is a no-op.
-    expect(sortClaudeModels(models).map((model) => model.id)).toEqual(ids);
-    expect(claudeLocalReasoningEffortsForModel("claude-haiku-5-5")).toEqual([]);
-  });
-
   it.each([
     "claude-opus-5-5",
     "us.anthropic.claude-opus-5-5",
@@ -31,6 +21,16 @@ describe("Claude model defaults", () => {
     "global.anthropic.claude-sonnet-5-5[1m]",
   ])("requires CLI 2.1.284 and offers all efforts for %s", (model) => {
     expect(minimumClaudeCliVersionForModel(model)).toBe("2.1.284");
+    expect(claudeLocalReasoningEffortsForModel(model)).toEqual(["low", "medium", "high", "xhigh", "max"]);
+  });
+
+  it.each([
+    "claude-haiku-5-5",
+    "claude-haiku-5-5[1m]",
+    "us.anthropic.claude-haiku-5-5",
+    "global.anthropic.claude-haiku-5-5[1m]",
+  ])("requires CLI 2.1.293 and offers all efforts for %s", (model) => {
+    expect(minimumClaudeCliVersionForModel(model)).toBe("2.1.293");
     expect(claudeLocalReasoningEffortsForModel(model)).toEqual(["low", "medium", "high", "xhigh", "max"]);
   });
 
@@ -55,6 +55,7 @@ describe("Claude model defaults", () => {
     expect(claudeLocalReasoningEffortsForModel("claude-sonnet-4-6")).toEqual(["low", "medium", "high", "max"]);
     expect(claudeLocalReasoningEffortsForModel("claude-sonnet-4-5")).toEqual(["low", "medium", "high"]);
     expect(claudeLocalReasoningEffortsForModel("claude-haiku-4-5")).toEqual([]);
+    expect(claudeLocalReasoningEffortsForModel("claude-haiku-5-5")).toEqual(["low", "medium", "high", "xhigh", "max"]);
     expect(claudeLocalReasoningEffortsForModel("custom-model")).toEqual(["low", "medium", "high"]);
   });
 

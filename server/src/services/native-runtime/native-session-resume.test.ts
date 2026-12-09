@@ -406,6 +406,31 @@ describe("a Google Antigravity session saved by the pending candidate", () => {
   });
 });
 
+describe("a Google Antigravity swarm and the task's ordinary session", () => {
+  // A swarm runs on the Antigravity CLI in a fresh session every time; the
+  // ordinary route cannot reopen the CLI's conversation, nor the CLI the
+  // ordinary one. Neither direction resumes: the next run starts fresh in the same workspace.
+  const antigravity = (runId: string, swarmRequest?: string) => buildNativeExecutionInput({
+    companyId, runId,
+    issue: { id: issueId, identifier: "DOT-2", title: "Test", description: null, workMode: "standard" },
+    taskPrompt: "Only the current turn", agentId,
+    workspace: { id: runId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+    normalizedSessionId, provider: "acpx", acpxAgent: "antigravity", model: "gemini-3.8-flash-low",
+    acpxPermissionMode: "approve-all", completionContract: execution(runId).completionContract,
+    runtimeContext: nativeRuntimeContextFixture(),
+    ...(swarmRequest === undefined ? {} : { antigravitySwarmRequest: swarmRequest }),
+  });
+  const savedBy = (saved: ReturnType<typeof antigravity>) =>
+    ({ ...previousRun(), runnerProfileJson: { ...previousRun().runnerProfileJson, nativeExecutionInput: saved } });
+
+  it("starts a swarm in a fresh session after an ordinary run, and an ordinary run fresh after a swarm", () => {
+    expect(rebindNativeSessionCheckpoint({ previousRun: savedBy(antigravity(previousRunId)), currentExecution: antigravity(currentRunId) })).not.toBeNull();
+    expect(rebindNativeSessionCheckpoint({ previousRun: savedBy(antigravity(previousRunId)), currentExecution: antigravity(currentRunId, "write a.txt") })).toBeNull();
+    expect(rebindNativeSessionCheckpoint({ previousRun: savedBy(antigravity(previousRunId, "write a.txt")), currentExecution: antigravity(currentRunId) })).toBeNull();
+    expect(rebindNativeSessionCheckpoint({ previousRun: savedBy(antigravity(previousRunId, "write a.txt")), currentExecution: antigravity(currentRunId, "write b.txt") })).toBeNull();
+  });
+});
+
 describe("a source whose provider state was not saved after its result was accepted", () => {
   const unsaved = { [NATIVE_PROVIDER_STATE_UNSAVED_KEY]: { code: NATIVE_PROVIDER_STATE_INCOMPATIBLE,
     reason: "harness_backup_not_saved", recordedAt: "2026-11-11T00:00:00.000Z" } };
@@ -2136,9 +2161,25 @@ describe("rebindNativeSessionCheckpoint", () => {
   it.each([
     ["codex", "sha256:07b116cd7f04b0c9a53b87818a910be32682d5df6181c2019cb1ba8e0077be99"],
     ["opencode", "sha256:310dd0367d7157669e9fbf4c41698372a9977ef94183330317167fe07a8987cb"],
-  ] as const)("keeps a remote %s checkpoint that already relayed its assigned gateway", (providerKind, retainedFingerprint) => {
-    expect(nativeToolContractFingerprintForTarget("remote", providerKind)).toBe(retainedFingerprint);
+  ] as const)("refreshes a remote %s checkpoint saved before full-context paging", (providerKind, retainedFingerprint) => {
+    expect(nativeToolContractFingerprintForTarget("remote", providerKind)).not.toBe(retainedFingerprint);
     expect(nativeToolContractFingerprintForTarget("local", providerKind)).not.toBe(retainedFingerprint);
+    const prior = previousRun({ nativeToolContractFingerprint: retainedFingerprint });
+    const saved = structuredClone(prior);
+    const calls: boolean[] = [];
+    const result = buildNativeExecutionWithCheckpoint({ previousRun: prior, normalizedSessionId,
+      executionTargetKind: "remote", toolRefreshOnResume: false,
+      buildExecution: options => {
+        calls.push(options.resumedSession);
+        const current = execution(currentRunId);
+        return { ...current, session: { ...current.session, normalizedSessionId: options.normalizedSessionId },
+          task: { ...current.task, prompt: options.resumedSession ? "Retained context" : "Fresh context with paged tools" } };
+      },
+    });
+    expect(calls).toEqual([true, false]);
+    expect(result.checkpoint).toBeNull();
+    expect(result.execution.task.prompt).toBe("Fresh context with paged tools");
+    expect(prior).toEqual(saved);
   });
 
   it("binds the provider tool catalog to the local or remote execution target", () => {
